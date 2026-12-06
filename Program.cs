@@ -2,6 +2,8 @@ using System.Text;
 using OpenCvSharp;
 
 Console.OutputEncoding = Encoding.UTF8;
+// Windows 배율(125%·150%)에서도 창 크기·좌표를 물리 픽셀로 받는다. 창을 찾거나 찍기 전에 켜야 한다.
+WinBridge.EnableDpiAwareness();
 
 const int brickPurchaseQuantity = 100;
 const int questTarget = 10_000;
@@ -53,20 +55,27 @@ for (int i = 0; i < args.Length; i++)
         BundledFiles.Prepare();
         return SquirrelStudy.Run(studyPath, Math.Max(1, studyStep));
     }
+    if (arg == "--puzzle-bench" && i + 1 < args.Length)
+    {
+        BundledFiles.Prepare();
+        return PuzzleBench.Run(args[++i]); // 기록 영상만 읽는다. 게임에 입력을 보내지 않는다.
+    }
+    if (arg == "--puzzle-export" && i + 2 < args.Length)
+    {
+        BundledFiles.Prepare();
+        return PuzzleLab.Export(args[i + 1], args.Skip(i + 2)); // 기록 영상만 읽는다. 게임에 입력을 보내지 않는다.
+    }
+    if (arg == "--puzzle-lab" && i + 1 < args.Length)
+    {
+        BundledFiles.Prepare();
+        string labRoot = args[++i];
+        string? labDump = i + 1 < args.Length ? args[++i] : null;
+        return PuzzleLab.Run(labRoot, labDump); // 기록 영상만 읽는다. 게임에 입력을 보내지 않는다.
+    }
     if (arg == "--pump-test")
         return SquirrelFramePump.SelfTest();
     if (arg == "--capture-bench")
-    {
-        // 게임 창을 읽기만 한다. 클릭이나 키 입력은 보내지 않는다.
-        nint benchWindow = MacBridge.Find("MapleStory Worlds");
-        using var benchFrame = new Mat();
-        var benchClock = System.Diagnostics.Stopwatch.StartNew();
-        int benchOk = 0;
-        for (int b = 0; b < 30; b++)
-            benchOk += MacBridge.Capture(benchWindow, benchFrame) ? 1 : 0;
-        Console.WriteLine($"캡처 {benchOk}/30 평균 {benchClock.Elapsed.TotalMilliseconds / 30:0.0}ms 크기 {benchFrame.Width}x{benchFrame.Height}");
-        return 0;
-    }
+        return LiveRunner.CaptureBench(); // 게임 창을 읽기만 한다. 클릭이나 키 입력은 보내지 않는다.
     if (arg == "--where")
     {
         where = true;
@@ -199,9 +208,11 @@ catch (Exception error)
 
 static int RunWhere()
 {
+    if (OperatingSystem.IsWindows())
+        return LiveRunner.WhereWindows();
     if (!OperatingSystem.IsMacOS())
     {
-        Console.WriteLine("클릭 좌표 확인은 맥에서만 합니다.");
+        Console.WriteLine("클릭 좌표 확인은 맥과 Windows에서만 합니다.");
         return 0;
     }
     if (!MacBridge.ClickPlaceSelfTest())

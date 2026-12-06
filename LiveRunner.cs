@@ -180,7 +180,7 @@ static class LiveRunner
 
     public static int Run(LiveOptions options)
     {
-        TryEnablePerMonitorDpiAwareness();
+        WinBridge.EnableDpiAwareness();
         RunData.Prepare();
 
         using var log = new LiveLogger(RunData.LogPath);
@@ -209,7 +209,7 @@ static class LiveRunner
 
         nint targetWindow = 0;
         WindowCapturer? capturer = null;
-        // 다람쥐 판 동안만 캡처를 별도 스레드에서 미리 한다(SquirrelFramePump.cs, 맥 전용).
+        // 다람쥐 판 동안만 캡처를 별도 스레드에서 미리 한다(SquirrelFramePump.cs, 맥·Windows).
         SquirrelFramePump? framePump = null;
         int squirrelFastFramesForStats = 0;
         TimeSpan lastLoopNow = TimeSpan.MinValue;
@@ -294,7 +294,7 @@ static class LiveRunner
         log.Write("  로그와 허풍선 영상은 exe 옆 봉황기록 폴더에 쌓입니다. 폴더를 통째로 보내면 됩니다.");
         log.Write("==================================================");
         log.Write(MotherboardBeep.Probe());
-        log.Write(AlertSound.EnableLoudOutput());
+        log.Write(AlertSound.DescribeOutput());
         log.Write("[대기 중] 게임 창을 띄운 뒤 F11 키를 눌러 시작하세요.");
 
         using var checkRaw = new Mat();
@@ -437,7 +437,7 @@ static class LiveRunner
                         pasteMisses++;
                         steps.Add($"{round}번째 붙여넣기 0칸");
                         SavePuzzleFieldShot(shot, $"{tag}-{round}번째붙여넣기0칸");
-                        log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] 허풍선 {tag} {round}번째 붙여넣기 뒤 입력칸이 비어 있습니다(게임이 Cmd+V를 받지 않음, 연속 {pasteMisses}번). 바로 두벌식으로 칩니다.");
+                        log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] 허풍선 {tag} {round}번째 붙여넣기 뒤 입력칸이 비어 있습니다(게임이 {(OperatingSystem.IsMacOS() ? "Cmd+V" : "Ctrl+V")}를 받지 않음, 연속 {pasteMisses}번). 바로 두벌식으로 칩니다.");
                         if (pasteMisses >= 2 && !pasteOff)
                         {
                             pasteOff = true;
@@ -585,12 +585,18 @@ static class LiveRunner
                             targetWindow = fitted;
                         Thread.Sleep(400);
                     }
+                    else if (OperatingSystem.IsWindows() && targetWindow != 0 && !autoResuming)
+                    {
+                        log.Write($"[창 맞추기] {WinBridge.Fit(targetWindow)}");
+                    }
 
                     input?.Dispose();
                     capturer?.Dispose();
                     capturer = new WindowCapturer(targetWindow);
                     framePump?.Dispose();
-                    framePump = OperatingSystem.IsMacOS() && targetWindow != 0 ? new SquirrelFramePump(targetWindow, clock) : null;
+                    framePump = targetWindow != 0 && (OperatingSystem.IsMacOS() || OperatingSystem.IsWindows())
+                        ? new SquirrelFramePump(capturer.TryCapture, clock)
+                        : null;
                     input = new FieldInput(targetWindow, options.DryRun);
                     lastReason = null;
                     lastHold = null;
@@ -654,12 +660,19 @@ static class LiveRunner
                         puzzles.ForceRestart(clock.Elapsed);
                         log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] 허풍선 판이 열린 채 다시 시작합니다. 글자를 새로 읽고 다시 넣습니다.");
                     }
-                    // 이전 실행이 붙여넣기(Cmd+V) 중에 끊겼으면 Cmd가 눌린 채 남을 수 있다. 시작할 때 수정키를 모두 뗀다.
-                    if (OperatingSystem.IsMacOS() && !options.DryRun)
-                        MacBridge.ReleaseModifiers();
+                    // 이전 실행이 붙여넣기(Cmd+V / Ctrl+V) 중에 끊겼으면 수정키가 눌린 채 남을 수 있다. 시작할 때 수정키를 모두 뗀다.
+                    if (!options.DryRun)
+                    {
+                        if (OperatingSystem.IsMacOS())
+                            MacBridge.ReleaseModifiers();
+                        else if (OperatingSystem.IsWindows())
+                            WinBridge.ReleaseModifiers();
+                    }
 
                     if (OperatingSystem.IsMacOS() && targetWindow != 0)
                         log.Write($"[초점 확인] 게임 창 앞: {(MacBridge.IsFront(targetWindow) ? "예" : "아니오")} | 접근성 초점 pid {MacBridge.FocusedPid()} (0이면 창 순서로 판단)");
+                    else if (OperatingSystem.IsWindows() && targetWindow != 0)
+                        log.Write($"[초점 확인] 게임 창 앞: {(WinBridge.IsFront(targetWindow) ? "예" : "아니오")} | 게임 화면을 다른 창이 덮으면 그 창이 찍히니 콘솔은 다른 모니터에 두세요.");
                     string titleText = targetWindow == 0 ? "주 모니터 전체 화면" : GetWindowTitle(targetWindow);
                     string rectNote = targetWindow == 0 ? "" : $" | HWND=0x{targetWindow:X} {DescribeClientRect(targetWindow)}";
                     log.Write($"[실행 시작] 대상: {titleText}{rectNote} (일시정지: F11 / 종료: END)");
@@ -757,7 +770,9 @@ static class LiveRunner
                 if (!loggedCaptureSize)
                 {
                     loggedCaptureSize = true;
-                    string resizeNote = raw.Width == 1920 && raw.Height == 1080 ? "원본" : "1920x1080 배치";
+                    string resizeNote = raw.Width == 1920 && raw.Height == 1080
+                        ? "원본"
+                        : OperatingSystem.IsWindows() ? "1920x1080 비율 맞춤(정확도는 1920x1080 원본이 가장 좋음)" : "1920x1080 배치";
                     log.Write($"[캡처] 해상도 {raw.Width}x{raw.Height} ({resizeNote})");
                 }
 
@@ -802,9 +817,7 @@ static class LiveRunner
                             lastSquirrelStatus = squirrels.Status;
                             log.Write($"[{now:hh\\:mm\\:ss}] {squirrels.Status}");
                         }
-                        bool fastFocused = targetWindow == 0 || (OperatingSystem.IsMacOS()
-                            ? MacBridge.IsFront(targetWindow)
-                            : GetForegroundWindow() == targetWindow);
+                        bool fastFocused = IsTargetFront(targetWindow);
                         if (squirrels.TryGetClick(out int fastX, out int fastY, out string fastDetail) && (fastFocused || options.DryRun))
                         {
                             log.Write($"[{now:hh\\:mm\\:ss}] 다람쥐 야바위 클릭 ({fastX},{fastY}) | {fastDetail} | 빠른 판독 {squirrelFastFrames}프레임");
@@ -1217,9 +1230,7 @@ static class LiveRunner
                         counter.MarkSupplied();
                     wasInBuy = pilot.InBuyPhase;
 
-                    bool focused = targetWindow == 0 || (OperatingSystem.IsMacOS()
-                        ? MacBridge.IsFront(targetWindow)
-                        : GetForegroundWindow() == targetWindow);
+                    bool focused = IsTargetFront(targetWindow);
                     if (!focused && !options.DryRun && !warnedFocus)
                     {
                         warnedFocus = true;
@@ -1547,10 +1558,21 @@ static class LiveRunner
     private static readonly TimeSpan PuzzleEpisodeOneTry = TimeSpan.FromSeconds(52);
     private static readonly TimeSpan PuzzleEpisodeStale = TimeSpan.FromSeconds(70);
 
+    // 판독은 모두 1920×1080 기준이다.
+    // Windows: 게임 화면이 다른 크기(창 모드, 1920×1080이 아닌 모니터의 전체 화면 등)면 1920×1080으로 늘이거나 줄인다.
+    //   클릭은 WinBridge.TryMapPoint가 같은 비율로 되돌린다. 예전에는 가운데만 잘라 붙이고 클릭은 비율로 보내서 둘이 어긋났다.
+    // 맥: 창을 1920×1080으로 맞춘 뒤 찍으므로(mac_fit) 크기가 다를 때만 예전처럼 위·가운데에 붙인다(맥에서 시험한 동작 그대로).
     private static Mat PlaceFrame(Mat raw, Mat destination)
     {
         if (raw.Width == 1920 && raw.Height == 1080)
             return raw;
+
+        if (!OperatingSystem.IsMacOS())
+        {
+            InterpolationFlags interpolation = raw.Width > 1920 || raw.Height > 1080 ? InterpolationFlags.Area : InterpolationFlags.Linear;
+            Cv2.Resize(raw, destination, new Size(1920, 1080), 0, 0, interpolation);
+            return destination;
+        }
 
         destination.Create(1080, 1920, MatType.CV_8UC3);
         destination.SetTo(new Scalar(0, 0, 0));
@@ -1564,19 +1586,64 @@ static class LiveRunner
         return destination;
     }
 
-    private static void TryEnablePerMonitorDpiAwareness()
+    private static bool IsTargetFront(nint targetWindow) =>
+        targetWindow == 0 || (OperatingSystem.IsMacOS() ? MacBridge.IsFront(targetWindow) : WinBridge.IsFront(targetWindow));
+
+    // --capture-bench: 게임 창을 30번 찍어 평균 시간을 잰다. 클릭이나 키 입력은 보내지 않는다.
+    public static int CaptureBench()
     {
-        try
+        nint window = FindTargetWindow(null);
+        if (window == 0)
         {
-            _ = SetProcessDpiAwarenessContext(new nint(-4));
+            Console.Error.WriteLine("게임 창을 찾지 못했습니다.");
+            return 1;
         }
-        catch
+        using var capturer = new WindowCapturer(window);
+        using var frame = new Mat();
+        var clock = Stopwatch.StartNew();
+        int ok = 0;
+        for (int i = 0; i < 30; i++)
+            ok += capturer.TryCapture(frame) ? 1 : 0;
+        Console.WriteLine($"캡처 {ok}/30 평균 {clock.Elapsed.TotalMilliseconds / 30:0.0}ms 크기 {frame.Width}x{frame.Height} | {DescribeClientRect(window)}");
+        return ok == 30 ? 0 : 4;
+    }
+
+    // --where (Windows): 게임 창 위치·배율과, 1920 좌표가 화면 어디를 누르게 되는지 보여 준다. 입력은 보내지 않는다.
+    public static int WhereWindows()
+    {
+        WinBridge.EnableDpiAwareness();
+        nint window = FindTargetWindow(null);
+        if (window == 0)
         {
+            Console.WriteLine("실패 게임 창을 찾지 못했습니다.");
+            return 4;
         }
+        Console.WriteLine($"게임 창 {GetWindowTitle(window)} | {DescribeClientRect(window)}");
+        using var frame = new Mat();
+        using var capturer = new WindowCapturer(window);
+        if (!capturer.TryCapture(frame) || frame.Empty())
+        {
+            Console.WriteLine("실패 게임 창을 캡처하지 못했습니다.");
+            return 4;
+        }
+        int status = 0;
+        foreach ((string label, int x, int y) in new[] { ("다람쥐 예시", 851, 461), ("허풍선 입력칸", 860, 932), ("허풍선 OK", 644, 987), ("화면 왼쪽 위", 0, 0), ("화면 오른쪽 아래", 1919, 1079) })
+        {
+            if (!WinBridge.TryMapPoint(window, x, y, out int screenX, out int screenY))
+            {
+                Console.WriteLine($"실패 {label} ({x},{y}) 좌표를 구하지 못했습니다.");
+                status = 4;
+                continue;
+            }
+            Console.WriteLine($"{label} ({x},{y}) -> 화면 ({screenX},{screenY})");
+        }
+        Console.WriteLine($"캡처 {frame.Width}x{frame.Height} | 초점 {(WinBridge.IsFront(window) ? "게임 창" : "다른 창")}");
+        return status;
     }
 
     public static int Snapshot()
     {
+        WinBridge.EnableDpiAwareness();
         nint window = FindTargetWindow(null);
         if (window == 0)
         {
@@ -1591,6 +1658,10 @@ static class LiveRunner
             nint fitted = FindTargetWindow(null);
             if (fitted != 0)
                 window = fitted;
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            Console.WriteLine(WinBridge.Fit(window));
         }
 
         using var raw = new Mat();
@@ -1681,16 +1752,9 @@ static class LiveRunner
     {
         if (OperatingSystem.IsMacOS())
             return MacBridge.Describe(hWnd);
-        if (hWnd == 0 || !IsWindow(hWnd))
+        if (hWnd == 0)
             return "(창 없음)";
-        if (IsIconic(hWnd))
-            return "(최소화됨)";
-        if (!GetClientRect(hWnd, out NativeRect rect))
-            return "(영역 조회 실패)";
-        var origin = new NativePoint(0, 0);
-        if (!ClientToScreen(hWnd, ref origin))
-            return $"{rect.Right - rect.Left}x{rect.Bottom - rect.Top}";
-        return $"({origin.X},{origin.Y}) {rect.Right - rect.Left}x{rect.Bottom - rect.Top}";
+        return WinBridge.Describe(hWnd);
     }
 
     private static readonly double[] SquirrelAfterSeconds = [0.3, 0.8, 1.5, 3.0];
@@ -1783,13 +1847,9 @@ static class LiveRunner
         return sb.ToString();
     }
 
+    // 맥은 MacBridge, Windows는 WinBridge로 찍는다. 둘 다 상태가 없어 메인 루프와 미리캡처 스레드가 함께 불러도 된다.
     private sealed class WindowCapturer : IDisposable
     {
-        private const uint Srccopy = 0x00CC0020;
-        private const uint DibRgbColors = 0;
-        private const int SmCxScreen = 0;
-        private const int SmCyScreen = 1;
-
         private readonly nint window;
 
         public WindowCapturer(nint window) => this.window = window;
@@ -1798,81 +1858,7 @@ static class LiveRunner
         {
             if (OperatingSystem.IsMacOS())
                 return window != 0 && MacBridge.Capture(window, output);
-
-            int width;
-            int height;
-            int srcX;
-            int srcY;
-            if (window == 0)
-            {
-                width = GetSystemMetrics(SmCxScreen);
-                height = GetSystemMetrics(SmCyScreen);
-                srcX = 0;
-                srcY = 0;
-            }
-            else
-            {
-                if (IsIconic(window) || !GetClientRect(window, out NativeRect rect))
-                    return false;
-                width = rect.Right - rect.Left;
-                height = rect.Bottom - rect.Top;
-                var origin = new NativePoint(0, 0);
-                if (!ClientToScreen(window, ref origin))
-                    return false;
-                srcX = origin.X;
-                srcY = origin.Y;
-            }
-
-            if (width <= 0 || height <= 0)
-                return false;
-
-            nint sourceDc = GetDC(0);
-            if (sourceDc == 0)
-                return false;
-
-            nint memoryDc = 0;
-            nint bitmap = 0;
-            nint previous = 0;
-            try
-            {
-                memoryDc = CreateCompatibleDC(sourceDc);
-                if (memoryDc == 0)
-                    return false;
-
-                bitmap = CreateCompatibleBitmap(sourceDc, width, height);
-                if (bitmap == 0)
-                    return false;
-
-                previous = SelectObject(memoryDc, bitmap);
-                if (!BitBlt(memoryDc, 0, 0, width, height, sourceDc, srcX, srcY, Srccopy))
-                    return false;
-
-                output.Create(height, width, MatType.CV_8UC3);
-                var info = new BitmapInfo
-                {
-                    Header = new BitmapInfoHeader
-                    {
-                        Size = (uint)Marshal.SizeOf<BitmapInfoHeader>(),
-                        Width = width,
-                        Height = -height,
-                        Planes = 1,
-                        BitCount = 24,
-                        Compression = 0
-                    }
-                };
-                int copied = GetDIBits(memoryDc, bitmap, 0, (uint)height, output.Data, ref info, DibRgbColors);
-                return copied == height;
-            }
-            finally
-            {
-                if (previous != 0)
-                    SelectObject(memoryDc, previous);
-                if (bitmap != 0)
-                    DeleteObject(bitmap);
-                if (memoryDc != 0)
-                    DeleteDC(memoryDc);
-                _ = ReleaseDC(0, sourceDc);
-            }
+            return WinBridge.Capture(window, output);
         }
 
         public void Dispose()
@@ -1887,9 +1873,6 @@ static class LiveRunner
 
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern bool SetProcessDpiAwarenessContext(nint value);
 
     [DllImport("kernel32.dll")]
     private static extern nint GetConsoleWindow();
@@ -1906,87 +1889,10 @@ static class LiveRunner
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(nint hWnd);
 
-    [DllImport("user32.dll")]
-    private static extern bool IsIconic(nint hWnd);
-
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowTextLengthW(nint hWnd);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowTextW(nint hWnd, StringBuilder buffer, int maxCount);
 
-    [DllImport("user32.dll")]
-    private static extern bool GetClientRect(nint hWnd, out NativeRect rect);
-
-    [DllImport("user32.dll")]
-    private static extern bool ClientToScreen(nint hWnd, ref NativePoint point);
-
-    [DllImport("user32.dll")]
-    private static extern int GetSystemMetrics(int index);
-
-    [DllImport("user32.dll")]
-    private static extern nint GetDC(nint hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern int ReleaseDC(nint hWnd, nint dc);
-
-    [DllImport("gdi32.dll")]
-    private static extern nint CreateCompatibleDC(nint dc);
-
-    [DllImport("gdi32.dll")]
-    private static extern bool DeleteDC(nint dc);
-
-    [DllImport("gdi32.dll")]
-    private static extern nint CreateCompatibleBitmap(nint dc, int width, int height);
-
-    [DllImport("gdi32.dll")]
-    private static extern nint SelectObject(nint dc, nint obj);
-
-    [DllImport("gdi32.dll")]
-    private static extern bool DeleteObject(nint obj);
-
-    [DllImport("gdi32.dll")]
-    private static extern bool BitBlt(nint destDc, int x, int y, int width, int height, nint srcDc, int srcX, int srcY, uint rop);
-
-    [DllImport("gdi32.dll")]
-    private static extern int GetDIBits(nint dc, nint bitmap, uint start, uint lines, nint bits, ref BitmapInfo info, uint usage);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct NativePoint(int x, int y)
-    {
-        public int X = x;
-        public int Y = y;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct NativeRect
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BitmapInfoHeader
-    {
-        public uint Size;
-        public int Width;
-        public int Height;
-        public ushort Planes;
-        public ushort BitCount;
-        public uint Compression;
-        public uint SizeImage;
-        public int XPelsPerMeter;
-        public int YPelsPerMeter;
-        public uint ClrUsed;
-        public uint ClrImportant;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BitmapInfo
-    {
-        public BitmapInfoHeader Header;
-        public uint Colors;
-    }
 }

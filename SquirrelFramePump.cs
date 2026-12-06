@@ -1,7 +1,8 @@
 using System.Diagnostics;
 using OpenCvSharp;
 
-// 다람쥐 판 동안 캡처를 별도 스레드에서 미리 해 둔다(맥 전용). 12월 6일에 넣었다.
+// 다람쥐 판 동안 캡처를 별도 스레드에서 미리 해 둔다(맥·Windows). 12월 6일에 넣었다.
+// Windows 화면 복사(BitBlt 1920×1080 + 색 변환)도 한 장에 수십 ms라 같은 이득이 있다.
 //
 // 실전 녹화(times.json)를 보면 섞이는 동안 프레임 간격이 약 50ms(초당 약 20장)였다.
 // 다람쥐 판독 12ms + 고정 대기 5ms를 빼면 캡처(CGWindowListCreateImage + 색 변환)가 약 30ms다.
@@ -27,12 +28,7 @@ sealed class SquirrelFramePump : IDisposable
     public int Failed { get; private set; }
     public double CaptureMs { get; private set; }
 
-    public SquirrelFramePump(nint window, Stopwatch clock)
-        : this(frame => MacBridge.Capture(window, frame), clock)
-    {
-    }
-
-    // 점검용: 캡처 함수를 바꿔 끼운다(--pump-test).
+    // capture: 게임 창을 찍는 함수. 점검(--pump-test)에서는 가짜 캡처를 끼운다.
     public SquirrelFramePump(Func<Mat, bool> capture, Stopwatch clock)
     {
         this.capture = capture;

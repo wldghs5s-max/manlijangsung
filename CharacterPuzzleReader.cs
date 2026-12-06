@@ -7,6 +7,7 @@ using Windows.Globalization;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
 #endif
+using Microsoft.ML.OnnxRuntime;
 using OpenCvSharp;
 
 sealed class CharacterPuzzleReader : IDisposable
@@ -65,6 +66,16 @@ sealed class CharacterPuzzleReader : IDisposable
     private string compositeNote = "";
     private int compositeReads;
     private Dictionary<char, double>[] compositeTally = NewTally();
+    // 전용 판별기(GlyphClassifier). 있으면 Windows에서는 문자 인식 대신 이것으로 읽는다.
+    private readonly GlyphClassifier? classifier;
+    private double[][]? classifierSum;
+    private int classifierFrames;
+    private static readonly double[] SlotCenterPixels = SlotX.Select(x => x * GlyphArea.Width).ToArray();
+    // 확정 조건: 프레임 ClassifierMinFrames장 이상, 칸마다 2등/1등 합계 비율 ClassifierMaxRatio 이하,
+    // 1등 평균 확률 ClassifierMinMean 이상, 같은 답이 두 번 연속. (Mac 기록 20판으로 정함)
+    private const int ClassifierMinFrames = 5;
+    private const double ClassifierMaxRatio = 0.30;
+    private const double ClassifierMinMean = 0.30;
 
     public CharacterPuzzleReader(string fileName)
     {
@@ -85,6 +96,10 @@ sealed class CharacterPuzzleReader : IDisposable
             failSuffix.Dispose();
             throw new InvalidDataException("fail-count-suffix.png 크기가 실패 횟수 /3 영역과 다릅니다.");
         }
+
+        string engine = Environment.GetEnvironmentVariable("BONGHWANG_OCR") ?? "";
+        if (OperatingSystem.IsWindows() && engine is not ("windows" or "paddle-line" or "paddle-cell"))
+            classifier = GlyphClassifier.Shared;
 
         glyphPath = Path.Combine(Path.GetTempPath(), "BonghwangWall", "glyph.png");
         compositePath = Path.Combine(Path.GetTempPath(), "BonghwangWall", "composite.png");
@@ -203,11 +218,14 @@ sealed class CharacterPuzzleReader : IDisposable
             if (state == DigitWatch.Stable && time - lastSample >= SampleGap)
             {
                 lastSample = time;
-                ReadGlyphs(frame);
+                if (classifier is not null)
+                    ClassifyFrame(frame);
+                else
+                    ReadGlyphs(frame);
                 readTo = time;
                 samples++;
             }
-            if (state == DigitWatch.Stable && time - lastInk >= InkGap)
+            if (classifier is null && state == DigitWatch.Stable && time - lastInk >= InkGap)
             {
                 lastInk = time;
                 AddInk(frame);
@@ -215,6 +233,28 @@ sealed class CharacterPuzzleReader : IDisposable
             return;
         }
 
+        if (open && time - lastSeen >= CloseGap)
+            Close();
+    }
+
+    // 실험실용: 판 열림과 회차(실패 횟수 변화)만 따라가고 글자는 읽지 않는다.
+    internal void ObserveOpenOnly(Mat frame, TimeSpan time)
+    {
+        if (frame.Width != 1920 || frame.Height != 1080)
+            return;
+        if (PanelScore(frame) >= PanelThreshold)
+        {
+            if (!open)
+                Begin(time);
+            if (WatchDigit(frame) == DigitWatch.Restart)
+            {
+                Close();
+                Begin(time);
+                WatchDigit(frame);
+            }
+            lastSeen = time;
+            return;
+        }
         if (open && time - lastSeen >= CloseGap)
             Close();
     }
@@ -253,6 +293,8 @@ sealed class CharacterPuzzleReader : IDisposable
         compositeNote = "";
         compositeReads = 0;
         compositeTally = NewTally();
+        classifierSum = null;
+        classifierFrames = 0;
         slots = NewSlots();
         settledRun = 0;
         lastGlyph?.Dispose();
@@ -364,6 +406,92 @@ sealed class CharacterPuzzleReader : IDisposable
             weakest = Math.Min(weakest, margin);
         }
         return new string(chars);
+    }
+
+    // 전용 판별기로 이 프레임의 여섯 칸을 읽어 칸별 확률을 더한다. 빈 칸(0번 클래스)은 답에서 뺀다.
+    // 합친 답과 확정 여부는 기존 합성 판독 자리(compositeAnswer/compositeCommit)에 넣어 나머지 흐름을 그대로 쓴다.
+    private void ClassifyFrame(Mat frame)
+    {
+        if (classifier is null || ocrError is not null)
+            return;
+        float[][] probs;
+        try
+        {
+            using var strip = new Mat(frame, GlyphArea);
+            if (CoveredByChat(strip))
+                return;
+            probs = classifier.Classify(strip, SlotCenterPixels);
+        }
+        catch (Exception error) when (error is OnnxRuntimeException or InvalidOperationException or ArgumentException)
+        {
+            readFailures++;
+            if (readFailures >= 5)
+                ocrError = error.Message;
+            return;
+        }
+
+        int classes = classifier.Classes.Length;
+        classifierSum ??= Enumerable.Range(0, 6).Select(_ => new double[classes]).ToArray();
+        for (int slot = 0; slot < 6; slot++)
+        {
+            for (int c = 1; c < classes; c++)
+                classifierSum[slot][c] += probs[slot][c];
+        }
+        classifierFrames++;
+
+        var answer = new char[6];
+        var notes = new string[6];
+        bool strong = classifierFrames >= ClassifierMinFrames;
+        for (int slot = 0; slot < 6; slot++)
+        {
+            double[] sum = classifierSum[slot];
+            int best = 1, second = 2;
+            if (sum[second] > sum[best])
+                (best, second) = (second, best);
+            for (int c = 3; c < classes; c++)
+            {
+                if (sum[c] > sum[best])
+                {
+                    second = best;
+                    best = c;
+                }
+                else if (sum[c] > sum[second])
+                {
+                    second = c;
+                }
+            }
+            string label = classifier.Classes[best];
+            answer[slot] = label.Length == 1 ? label[0] : '?';
+            double ratio = sum[best] <= 0 ? 1 : sum[second] / sum[best];
+            double mean = sum[best] / classifierFrames;
+            if (ratio > ClassifierMaxRatio || mean < ClassifierMinMean)
+                strong = false;
+            notes[slot] = string.Create(CultureInfo.InvariantCulture, $"{answer[slot]}>{classifier.Classes[second]} {ratio:0.00}/{mean:0.00}");
+        }
+
+        string current = new(answer);
+        compositeAnswer = current;
+        // 일찍 확정하지 않는다: 기록 17판에서 자신 있게 틀린 칸(청→정 2등비 0.02, 원→윈 0.01)이 있어
+        // 확신 기준으로는 오답을 막을 수 없었다. 프레임을 가장 많이 모은 15초 시점 답(TryCurrentAnswer)을 쓴다.
+        string state = strong ? "강함" : "약함";
+        compositeNote = $"판별기 {current} {state} ({classifierFrames}프레임) | 칸별 1등>2등 2등비/평균 {string.Join(" ", notes)}";
+    }
+
+    // 파란 채팅창이 글자 영역을 덮은 프레임(기록 2424장 중 113장, 파란 비율 5% 이상이고 나머지는 거의 0)은 읽지 않는다.
+    private static bool CoveredByChat(Mat stripBgr)
+    {
+        using var mask = new Mat();
+        Mat[] channels = Cv2.Split(stripBgr);
+        using var b = channels[0];
+        using var g = channels[1];
+        using var r = channels[2];
+        using var bMinusR = new Mat();
+        Cv2.Subtract(b, r, bMinusR);
+        Cv2.InRange(bMinusR, new Scalar(26), new Scalar(255), mask);
+        using var bright = new Mat();
+        Cv2.InRange(b, new Scalar(111), new Scalar(255), bright);
+        Cv2.BitwiseAnd(mask, bright, mask);
+        return Cv2.CountNonZero(mask) > stripBgr.Rows * stripBgr.Cols * 0.05;
     }
 
     private void AddInk(Mat frame)
@@ -644,6 +772,10 @@ sealed class CharacterPuzzleReader : IDisposable
         }
         return distance <= 0.08 ? best : -1;
     }
+
+    internal static Rect GlyphRect => GlyphArea;
+    internal static double SlotCenter(int slot) => SlotX[slot];
+    internal static Mat EnhanceForLab(Mat luma) => Enhance(luma);
 
     private static Mat Enhance(Mat luma)
     {
@@ -1090,8 +1222,19 @@ sealed class CharacterPuzzleReader : IDisposable
         }
     }
 
-    private IGlyphSession OpenSession() =>
-        OperatingSystem.IsWindows() ? new WindowsGlyphSession() : new VisionSession();
+    // BONGHWANG_OCR=windows | paddle-line | paddle-cell 로 Windows 판독 엔진을 고른다(채점용). 기본은 windows.
+    private IGlyphSession OpenSession()
+    {
+        if (!OperatingSystem.IsWindows())
+            return new VisionSession();
+        string engine = Environment.GetEnvironmentVariable("BONGHWANG_OCR") ?? "windows";
+        return engine switch
+        {
+            "paddle-line" => new PaddleGlyphSession(perCell: false),
+            "paddle-cell" => new PaddleGlyphSession(perCell: true),
+            _ => new WindowsGlyphSession()
+        };
+    }
 
     private interface IGlyphSession : IDisposable
     {
@@ -1120,42 +1263,112 @@ sealed class CharacterPuzzleReader : IDisposable
         {
         }
 
+        // Windows 문자 인식은 맥 Vision과 달리 붙어 있는 글자를 한 단어로 묶고, 단어 상자 하나만 돌려준다.
+        // 예전에는 단어 상자를 글자 수로 똑같이 나눠 자리를 정했는데, 일그러진 글자가 묶이거나 빠지면 자리가 밀려
+        // 허풍선영상(파성령연지청)·허풍선영상2(사다마사주람)를 둘 다 틀렸다(12/6 Windows 리허설).
+        // 그래서 여섯 칸을 글자 사이 빈 열에서 잘라 넓은 흰 틈을 두고 다시 늘어놓은 그림을 읽는다.
+        // 칸마다 한 단어로 읽히므로 글자가 어느 칸인지 정확히 알 수 있고, 위치는 원래 그림 좌표로 되돌려 준다.
         private async Task<List<(string Glyph, double X, double Y)>> ReadAsync(string imagePath)
         {
-            await using FileStream file = File.OpenRead(imagePath);
-            using var random = file.AsRandomAccessStream();
-            BitmapDecoder decoder = await BitmapDecoder.CreateAsync(random);
-            using SoftwareBitmap bitmap = await decoder.GetSoftwareBitmapAsync(
-                BitmapPixelFormat.Bgra8,
-                BitmapAlphaMode.Premultiplied);
-            OcrResult result = await engine.RecognizeAsync(bitmap);
-            double width = bitmap.PixelWidth;
-            double height = bitmap.PixelHeight;
+            using Mat source = Cv2.ImDecode(await File.ReadAllBytesAsync(imagePath), ImreadModes.Grayscale);
+            if (source.Empty())
+                throw new InvalidOperationException("글자 그림을 읽지 못했습니다.");
+
+            int[] cuts = SlotCuts(source);
+            // 틈은 그림 높이의 절반. 12/6 Windows 리허설(정답 있는 영상 두 개)에서 0.25·0.4·0.5·0.65·1·2배를 비교해
+            // 0.5배가 12글자 중 11글자로 가장 많이 맞았다(예전 단어 나누기는 7글자). 2배는 그림이 너무 넓어져 거의 못 읽었다.
+            int gap = Math.Max(20, source.Height / 2);
+            int spreadWidth = source.Width + (gap * (cuts.Length - 2));
+            using var spread = new Mat(source.Height, spreadWidth, MatType.CV_8UC1, Scalar.All(255));
+            var cells = new (int SpreadX, int SourceX, int Width)[cuts.Length - 1];
+            int cursor = 0;
+            for (int cell = 0; cell < cells.Length; cell++)
+            {
+                int from = cuts[cell];
+                int width = cuts[cell + 1] - from;
+                cells[cell] = (cursor, from, width);
+                if (width > 0)
+                {
+                    using var piece = new Mat(source, new Rect(from, 0, width, source.Height));
+                    using var target = new Mat(spread, new Rect(cursor, 0, width, source.Height));
+                    piece.CopyTo(target);
+                }
+                cursor += width + gap;
+            }
+
+            double sourceWidth = source.Width;
+            double sourceHeight = source.Height;
             var found = new List<(string, double, double)>();
+            foreach ((char glyph, double spreadX, double centerY) in await RecognizeAsync(spread))
+            {
+                int cell = CellAt(cells, spreadX, gap);
+                double offset = Math.Clamp(spreadX - cells[cell].SpreadX, 0, Math.Max(0, cells[cell].Width - 1));
+                // 맥 Vision처럼 x는 왼쪽, y는 아래쪽이 0인 0~1 값으로 돌려준다.
+                found.Add((glyph.ToString(), (cells[cell].SourceX + offset) / sourceWidth, 1 - (centerY / sourceHeight)));
+            }
+            return found;
+        }
+
+        // 흑백 그림을 읽어 글자마다 (글자, 가운데 x, 가운데 y)를 그림 픽셀 좌표로 돌려준다.
+        // 한 단어에 글자가 여럿이면 단어 상자를 글자 수로 나눈다.
+        private async Task<List<(char Glyph, double X, double Y)>> RecognizeAsync(Mat gray)
+        {
+            using var ocrInput = new Mat();
+            double shrink = 1;
+            int limit = (int)OcrEngine.MaxImageDimension;
+            if (gray.Width > limit || gray.Height > limit)
+            {
+                shrink = Math.Min(limit / (double)gray.Width, limit / (double)gray.Height);
+                Cv2.Resize(gray, ocrInput, new Size((int)(gray.Width * shrink), (int)(gray.Height * shrink)), 0, 0, InterpolationFlags.Area);
+            }
+            else
+            {
+                gray.CopyTo(ocrInput);
+            }
+            using var bgra = new Mat();
+            Cv2.CvtColor(ocrInput, bgra, ColorConversionCodes.GRAY2BGRA);
+            byte[] pixels = new byte[bgra.Width * bgra.Height * 4];
+            System.Runtime.InteropServices.Marshal.Copy(bgra.Data, pixels, 0, pixels.Length);
+            using SoftwareBitmap bitmap = SoftwareBitmap.CreateCopyFromBuffer(
+                pixels.AsBuffer(), BitmapPixelFormat.Bgra8, bgra.Width, bgra.Height, BitmapAlphaMode.Premultiplied);
+            OcrResult result = await engine.RecognizeAsync(bitmap);
+
+            var glyphs = new List<(char, double, double)>();
             foreach (OcrLine line in result.Lines)
             {
                 foreach (OcrWord word in line.Words)
                 {
-                    var syllables = new List<char>();
-                    foreach (char character in word.Text)
-                    {
-                        if (IsSyllable(character))
-                            syllables.Add(character);
-                    }
-                    if (syllables.Count == 0 || width <= 0 || height <= 0)
+                    var syllables = word.Text.Where(IsSyllable).ToList();
+                    if (syllables.Count == 0)
                         continue;
-
                     Windows.Foundation.Rect rect = word.BoundingRect;
+                    double slice = rect.Width / syllables.Count;
+                    double centerY = (rect.Y + (rect.Height / 2)) / shrink;
                     for (int i = 0; i < syllables.Count; i++)
-                    {
-                        double slice = rect.Width / syllables.Count;
-                        double midX = (rect.X + (slice * i) + (slice / 2)) / width;
-                        double midY = 1 - ((rect.Y + (rect.Height / 2)) / height);
-                        found.Add((syllables[i].ToString(), midX, midY));
-                    }
+                        glyphs.Add((syllables[i], (rect.X + (slice * i) + (slice / 2)) / shrink, centerY));
                 }
             }
-            return found;
+            return glyphs;
+        }
+
+        private static int CellAt((int SpreadX, int SourceX, int Width)[] cells, double spreadX, int gap)
+        {
+            int best = 0;
+            double distance = double.MaxValue;
+            for (int i = 0; i < cells.Length; i++)
+            {
+                double left = cells[i].SpreadX - (gap / 2.0);
+                double right = cells[i].SpreadX + cells[i].Width + (gap / 2.0);
+                if (spreadX >= left && spreadX < right)
+                    return i;
+                double center = cells[i].SpreadX + (cells[i].Width / 2.0);
+                if (Math.Abs(center - spreadX) < distance)
+                {
+                    distance = Math.Abs(center - spreadX);
+                    best = i;
+                }
+            }
+            return best;
         }
 #else
         public WindowsGlyphSession() =>
@@ -1168,6 +1381,89 @@ sealed class CharacterPuzzleReader : IDisposable
         {
         }
 #endif
+    }
+
+    // 그림(3배 확대 + 사방 24픽셀 테두리)에서 여섯 칸을 나눌 x 위치 일곱 개. 이웃 칸 가운데 지점 근처에서 잉크가 가장 적은 열을 고른다.
+    private static int[] SlotCuts(Mat image)
+    {
+        const int border = 24;
+        int width = image.Width;
+        double cropWidth = width - (border * 2);
+        if (cropWidth <= SlotX.Length)
+            return [0, width];
+
+        using var inkColumns = new Mat();
+        using var inverted = new Mat();
+        Cv2.BitwiseNot(image, inverted);
+        Cv2.Reduce(inverted, inkColumns, ReduceDimension.Row, ReduceTypes.Sum, MatType.CV_32SC1.Value);
+        var ink = new int[width];
+        System.Runtime.InteropServices.Marshal.Copy(inkColumns.Data, ink, 0, ink.Length);
+
+        var cuts = new int[SlotX.Length + 1];
+        cuts[0] = 0;
+        cuts[^1] = width;
+        int search = (int)Math.Round(cropWidth * 0.035);
+        for (int i = 1; i < SlotX.Length; i++)
+        {
+            int middle = Math.Clamp(border + (int)Math.Round((SlotX[i - 1] + SlotX[i]) / 2 * cropWidth), cuts[i - 1] + 1, width - 2);
+            int best = middle;
+            int last = Math.Min(width - 2, middle + search);
+            for (int x = Math.Max(cuts[i - 1] + 1, middle - search); x <= last; x++)
+            {
+                if (ink[x] < ink[best] || (ink[x] == ink[best] && Math.Abs(x - middle) < Math.Abs(best - middle)))
+                    best = x;
+            }
+            cuts[i] = best;
+        }
+        return cuts;
+    }
+
+    // PaddleOCR 한국어 인식 모델로 읽는다. 맥 Vision처럼 글자마다 (글자, x, y)를 0~1 값으로 돌려준다(y는 아래쪽 0).
+    // line: 그림 한 장을 한 줄로 읽고 CTC 위치로 x를 정한다. cell: 여섯 칸을 잘라 칸마다 한 글자씩 읽는다.
+    private sealed class PaddleGlyphSession(bool perCell) : IGlyphSession
+    {
+        private readonly PaddleGlyphReader reader = PaddleGlyphReader.Open();
+
+        public IEnumerable<(string Glyph, double X, double Y)> Read(string imagePath)
+        {
+            using Mat source = Cv2.ImDecode(File.ReadAllBytes(imagePath), ImreadModes.Grayscale);
+            if (source.Empty())
+                throw new InvalidOperationException("글자 그림을 읽지 못했습니다.");
+
+            var found = new List<(string, double, double)>();
+            double width = source.Width;
+            if (!perCell)
+            {
+                foreach ((char glyph, _, double x) in reader.Recognize(source))
+                {
+                    if (IsSyllable(glyph))
+                        found.Add((glyph.ToString(), x / width, 0.5));
+                }
+                return found;
+            }
+
+            int[] cuts = SlotCuts(source);
+            int pad = Math.Max(8, source.Height / 4);
+            for (int cell = 0; cell + 1 < cuts.Length; cell++)
+            {
+                int from = cuts[cell];
+                int cellWidth = cuts[cell + 1] - from;
+                if (cellWidth < 2)
+                    continue;
+                using var piece = new Mat(source, new Rect(from, 0, cellWidth, source.Height));
+                using var padded = new Mat();
+                Cv2.CopyMakeBorder(piece, padded, 0, 0, pad, pad, BorderTypes.Constant, Scalar.All(255));
+                var best = reader.Recognize(padded)
+                    .Where(item => IsSyllable(item.Glyph))
+                    .OrderByDescending(item => item.Prob)
+                    .FirstOrDefault();
+                if (best.Glyph != default)
+                    found.Add((best.Glyph.ToString(), (from + (cellWidth / 2.0)) / width, 0.5));
+            }
+            return found;
+        }
+
+        public void Dispose() => reader.Dispose();
     }
 
     private void DropSession()
