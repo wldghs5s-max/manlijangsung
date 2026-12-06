@@ -8,6 +8,14 @@ static class RunData
     public static string LogPath => Path.Combine(Root, "실행로그.txt");
     public static string PuzzleRoot => Path.Combine(Root, "허풍선");
 
+    // 점검용: 기록 폴더를 잠깐 다른 곳으로 돌린다(실제 봉황기록 폴더를 건드리지 않게).
+    internal static string SwapRoot(string path)
+    {
+        string old = Root;
+        Root = path;
+        return old;
+    }
+
     public static void Prepare()
     {
         string? exePath = Environment.ProcessPath;

@@ -207,6 +207,45 @@ sealed class HudReader : IDisposable
         return innerTotal > 0 && (double)innerDark / innerTotal >= 0.45;
     }
 
+    public bool HasSystemConfirmDialog(Mat frame)
+    {
+        if (frame.Width != 1920 || frame.Height != 1080 || frame.Type() != MatType.CV_8UC3)
+            return false;
+
+        int stride = (int)frame.Step();
+        int blue = 0;
+        int tan = 0;
+        int minY = int.MaxValue;
+        int maxY = 0;
+        byte[] row = new byte[600 * 3];
+        for (int y = 400; y < 700; y += 8)
+        {
+            nint rowPtr = frame.Data + (y * stride) + (700 * 3);
+            System.Runtime.InteropServices.Marshal.Copy(rowPtr, row, 0, row.Length);
+            for (int dx = 0; dx < 600; dx += 8)
+            {
+                int off = dx * 3;
+                int b = row[off];
+                int g = row[off + 1];
+                int r = row[off + 2];
+                if (b > 150 && b > r + 30 && b > g + 15 && r > 80 && r < 190 && g > 100 && g < 200)
+                {
+                    blue++;
+                    if (y < minY)
+                        minY = y;
+                    if (y > maxY)
+                        maxY = y;
+                }
+                else if (r >= 160 && g >= 100 && g <= 170 && b <= 90 && r > b + 60)
+                {
+                    tan++;
+                }
+            }
+        }
+
+        return blue is >= 40 and <= 260 && maxY - minY <= 72 && tan >= 40;
+    }
+
     public bool IsWorldMap(Mat frame)
     {
         if (frame.Width != 1920 || frame.Height != 1080)

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 static class AlertSound
@@ -8,7 +9,9 @@ static class AlertSound
     public static string EnableLoudOutput()
     {
         if (!OperatingSystem.IsWindows())
-            return "알림음은 Windows에서만 납니다.";
+            return OperatingSystem.IsMacOS()
+                ? "허풍선 알림은 맥 알림음을 세 번 울립니다."
+                : "알림음은 Windows에서만 납니다.";
 
         bool wave = waveOutSetVolume(0, 0xFFFFFFFF) == 0;
         bool endpoint = TrySetEndpointFullVolume();
@@ -19,10 +22,35 @@ static class AlertSound
         return "허풍선 알림음을 재생합니다. Windows 볼륨을 올려 두세요.";
     }
 
+    public static void PlayPing()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            Play();
+            return;
+        }
+
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                PlayMacSound("/System/Library/Sounds/Ping.aiff");
+            }
+            catch (Exception)
+            {
+                MacBridge.Beep();
+            }
+        });
+    }
+
     public static void Play()
     {
         if (!OperatingSystem.IsWindows())
+        {
+            if (OperatingSystem.IsMacOS())
+                PlayMacAlarm();
             return;
+        }
 
         ThreadPool.QueueUserWorkItem(_ =>
         {
@@ -41,6 +69,43 @@ static class AlertSound
                 Monitor.Exit(Gate);
             }
         });
+    }
+
+    private static void PlayMacAlarm()
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            if (!Monitor.TryEnter(Gate))
+                return;
+            try
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    if (!PlayMacSound("/System/Library/Sounds/Sosumi.aiff"))
+                        MacBridge.Beep();
+                }
+            }
+            catch (Exception)
+            {
+                MacBridge.Beep();
+            }
+            finally
+            {
+                Monitor.Exit(Gate);
+            }
+        });
+    }
+
+    private static bool PlayMacSound(string path)
+    {
+        if (!File.Exists(path))
+            return false;
+        using var play = Process.Start(new ProcessStartInfo("afplay", path)
+        {
+            CreateNoWindow = true,
+            UseShellExecute = false
+        });
+        return play is not null && play.WaitForExit(2500) && play.ExitCode == 0;
     }
 
     private static bool TrySetEndpointFullVolume()

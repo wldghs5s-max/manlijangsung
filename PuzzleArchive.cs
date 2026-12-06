@@ -4,7 +4,7 @@ using OpenCvSharp;
 
 sealed class PuzzleLedger
 {
-    public const int AutoTypeLimit = 2;
+    public const int AutoTypeLimit = 3;
     private static readonly TimeSpan Tail = TimeSpan.FromSeconds(1.2);
 
     private readonly List<PuzzleAttemptRecord> attempts = [];
@@ -25,7 +25,8 @@ sealed class PuzzleLedger
     public bool JustOpened { get; private set; }
     public bool JustRestarted { get; private set; }
     public string? RestartReason { get; private set; }
-    public bool CanAutoType => Active && !HandedToUser && AutoTyped < AutoTypeLimit && !typedThisAttempt;
+    // 멈추지 않는다: 판이 열려 있으면 회차마다 자동으로 넣는다(게임이 실패 3회로 판을 닫는다). AutoTypeLimit은 기록용.
+    public bool CanAutoType => Active && !typedThisAttempt;
     public IReadOnlyList<PuzzleAttemptRecord> Attempts => attempts;
     public IReadOnlyList<string> Reasons => reasons;
 
@@ -75,8 +76,6 @@ sealed class PuzzleLedger
             detail = "";
             JustRestarted = true;
             RestartReason = reason;
-            if (!HandedToUser && AutoTyped >= AutoTypeLimit)
-                Handoff("자동 입력 2회가 모두 실패해서 다음 기회는 직접 처리");
         }
 
         if (!open && !pendingClose)
@@ -92,7 +91,7 @@ sealed class PuzzleLedger
 
     public void NoteAutoTyped(string answer, string readDetail)
     {
-        if (!CanAutoType)
+        if (!Active || typedThisAttempt)
             return;
         AutoTyped++;
         typedThisAttempt = true;
@@ -148,7 +147,7 @@ sealed class PuzzleLedger
         }
         else if (AutoTyped > 0 && typedThisAttempt)
         {
-            outcome = "2회내성공";
+            outcome = "자동성공";
             outcomeDetail = $"자동 입력 {AutoTyped}회 안에 문제 창이 닫힘";
         }
         else
@@ -159,7 +158,7 @@ sealed class PuzzleLedger
 
         string attemptResult = outcome switch
         {
-            "2회내성공" or "사용자마무리" => "성공",
+            "자동성공" or "2회내성공" or "사용자마무리" => "성공",
             "실패" => "실패",
             _ => "종료"
         };
@@ -195,6 +194,7 @@ sealed class PuzzleArchive : IDisposable
 
     public bool Capturing => ledger.Active;
     public bool CanAutoType => ledger.CanAutoType;
+    public bool HandedToUser => ledger.HandedToUser;
     public bool JustOpened => ledger.JustOpened;
     public bool JustRestarted => ledger.JustRestarted;
     public string? RestartReason => ledger.RestartReason;
@@ -223,6 +223,16 @@ sealed class PuzzleArchive : IDisposable
     }
 
     public void NoteAutoTyped(string answer, string detail) => ledger.NoteAutoTyped(answer, detail);
+
+    // 멈춘 동안 열린 채 남은 기록을 지금까지로 마감한다. 그대로 두면 재개 뒤 새 판이 이 기록에 붙고,
+    // 판 시계가 몇 분으로 잡혀 곧바로 비상 입력(판독 부족 채운 답)을 한다(12/6 검토).
+    public string? FinishNow()
+    {
+        if (!ledger.Active)
+            return null;
+        ledger.ForceFinish(out string outcome, out string outcomeDetail);
+        return Save(outcome, outcomeDetail);
+    }
 
     public void Handoff(string reason) => ledger.Handoff(reason);
 

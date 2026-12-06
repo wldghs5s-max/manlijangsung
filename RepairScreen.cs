@@ -4,7 +4,8 @@ enum RepairDialog
 {
     None,
     Crack,
-    BrickUsed
+    BrickUsed,
+    NoBrick
 }
 
 enum BrickStock
@@ -24,9 +25,12 @@ sealed class RepairScreen : IDisposable
 
     private static readonly Rect PanelArea = new(636, 266, 102, 52);
     private static readonly Rect DialogArea = new(754, 345, 300, 58);
+    private static readonly Rect ParchmentPhraseBand = new(680, 300, 820, 340);
+    private static readonly Rect NoBrickParchmentArea = new(640, 310, 640, 210);
     private static readonly Rect InventoryRowArea = new(1500, 129, 120, 30);
     private static readonly Rect BrickNameCrop = new(68, 0, 52, 30);
     private static readonly Rect InventoryNameScanArea = new(1545, 110, 110, 550);
+    private static readonly Rect SecretarySearchArea = new(1540, 100, 230, 480);
     private static readonly Rect InventoryInteriorArea = new(1500, 129, 240, 280);
     private static readonly Rect QuantityArea = new(1620, 129, 118, 30);
 
@@ -38,6 +42,7 @@ sealed class RepairScreen : IDisposable
     private readonly Mat brickNameGray;
     private readonly Mat nextRow;
     private readonly Mat two;
+    private readonly Mat? guknaeSecretary;
     private readonly Mat? promptGray;
     private readonly Mat? promptMask;
     private readonly Mat? promptHalf;
@@ -49,6 +54,8 @@ sealed class RepairScreen : IDisposable
     private readonly Mat halfMatch = new();
     private readonly Mat promptRoiMask = new();
     private readonly Mat promptRoiMatch = new();
+    private readonly RepairLineReader lineReader = new();
+    private readonly Mat dialogColor = new();
 
     public RepairScreen()
     {
@@ -69,6 +76,16 @@ sealed class RepairScreen : IDisposable
         brickName = nameSlice.Clone();
         nextRow = LoadMask(Path.Combine(templates, "next-row.png"), InventoryRowArea, BrightTextThreshold, ThresholdTypes.Binary);
         two = LoadMask(Path.Combine(templates, "brick-count-two.png"), QuantityArea, BrightTextThreshold, ThresholdTypes.Binary);
+        guknaeSecretary = null;
+        string secretaryPath = Path.Combine(templates, "secretary-guknae.png");
+        if (File.Exists(secretaryPath))
+        {
+            Mat secretary = Cv2.ImRead(secretaryPath, ImreadModes.Grayscale);
+            if (secretary.Empty())
+                secretary.Dispose();
+            else
+                guknaeSecretary = secretary;
+        }
 
         string promptPath = Path.Combine(templates, "character-prompt.png");
         if (File.Exists(promptPath))
@@ -151,7 +168,12 @@ sealed class RepairScreen : IDisposable
 
         ReadArea(frame, PanelArea);
         if (Similarity(crop, panel) < 0.86)
-            return RepairDialog.None;
+            return MatchParchmentPhrase(frame);
+
+        // 없음 문구는 균열 안내와 글자 모양이 겹친다. 세 줄을 먼저 읽고 없음을 우선한다.
+        RepairDialog phrase = MatchParchmentPhrase(frame);
+        if (phrase == RepairDialog.NoBrick)
+            return RepairDialog.NoBrick;
 
         ReadArea(frame, DialogArea);
         Cv2.Threshold(crop, crop, TextThreshold, 255, ThresholdTypes.BinaryInv);
@@ -162,7 +184,101 @@ sealed class RepairScreen : IDisposable
             if (Similarity(crop, template) >= DialogThreshold)
                 return RepairDialog.BrickUsed;
         }
-        return RepairDialog.None;
+
+        // 재고를 못 읽어도, 성벽을 돌 때 뜨는 없음 문구가 벽돌이 없다는 신호다.
+        // 없음 문구는 세 줄이라 위쪽 안내 칸에 안 들어온다. 두루마리 전체를 다시 읽는다.
+        string? line = ReadDialogLine(frame);
+        if (RepairPhrase.MeansNoBricks(line))
+            return RepairDialog.NoBrick;
+        return phrase == RepairDialog.None ? RepairDialog.None : phrase;
+    }
+
+    private RepairDialog MatchParchmentPhrase(Mat frame)
+    {
+        using var region = new Mat(frame, ParchmentPhraseBand);
+        if (!LooksLikeParchment(region))
+            return RepairDialog.None;
+        try
+        {
+            Cv2.Resize(region, dialogColor, new Size(region.Width * 2, region.Height * 2), 0, 0, InterpolationFlags.Cubic);
+            return RepairPhrase.FromLine(lineReader.Read(dialogColor));
+        }
+        catch (Exception)
+        {
+            return RepairDialog.None;
+        }
+    }
+
+    private static bool LooksLikeParchment(Mat region)
+    {
+        int yellow = 0;
+        int total = 0;
+        int height = region.Height;
+        int width = region.Width;
+        for (int y = 0; y < height; y += 8)
+        {
+            for (int x = 0; x < width; x += 8)
+            {
+                Vec3b pixel = region.At<Vec3b>(y, x);
+                int b = pixel.Item0;
+                int g = pixel.Item1;
+                int r = pixel.Item2;
+                if (r >= 150 && g >= 90 && r > b + 40)
+                    yellow++;
+                total++;
+            }
+        }
+        return total > 0 && yellow >= total * 0.35;
+    }
+
+    public bool ParchmentMeansNoBricks(Mat frame)
+    {
+        if (frame.Width != 1920 || frame.Height != 1080)
+            return false;
+        try
+        {
+            using var region = new Mat(frame, NoBrickParchmentArea);
+            Cv2.Resize(region, dialogColor, new Size(region.Width * 2, region.Height * 2), 0, 0, InterpolationFlags.Cubic);
+            return RepairPhrase.MeansNoBricks(lineReader.Read(dialogColor));
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private string? ReadDialogLine(Mat frame)
+    {
+        try
+        {
+            using var region = new Mat(frame, DialogArea);
+            Cv2.Resize(region, dialogColor, new Size(region.Width * 3, region.Height * 3), 0, 0, InterpolationFlags.Cubic);
+            return lineReader.Read(dialogColor);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    public bool TryFindGuknaeSecretary(Mat frame, out int x, out int y)
+    {
+        x = 0;
+        y = 0;
+        if (guknaeSecretary is null || frame.Width != 1920 || frame.Height != 1080)
+            return false;
+        if (SecretarySearchArea.Width <= guknaeSecretary.Width || SecretarySearchArea.Height <= guknaeSecretary.Height)
+            return false;
+
+        ReadArea(frame, SecretarySearchArea);
+        Cv2.MatchTemplate(crop, guknaeSecretary, match, TemplateMatchModes.CCoeffNormed);
+        Cv2.MinMaxLoc(match, out _, out double score, out _, out Point loc);
+        if (score < 0.82)
+            return false;
+
+        x = SecretarySearchArea.X + loc.X + (guknaeSecretary.Width / 2);
+        y = SecretarySearchArea.Y + loc.Y + (guknaeSecretary.Height / 2);
+        return true;
     }
 
     public bool IsInventoryVisible(Mat frame)
@@ -263,6 +379,7 @@ sealed class RepairScreen : IDisposable
         brickNameGray.Dispose();
         nextRow.Dispose();
         two.Dispose();
+        guknaeSecretary?.Dispose();
         promptGray?.Dispose();
         promptMask?.Dispose();
         promptHalf?.Dispose();
@@ -274,5 +391,7 @@ sealed class RepairScreen : IDisposable
         halfMatch.Dispose();
         promptRoiMask.Dispose();
         promptRoiMatch.Dispose();
+        dialogColor.Dispose();
+        lineReader.Dispose();
     }
 }

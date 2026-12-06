@@ -54,6 +54,12 @@ sealed class RepairCounter
 
         reported = dialog;
         lastSeen = time;
+        if (dialog == RepairDialog.NoBrick)
+        {
+            NoteOutOfBricks(candidateSince);
+            return;
+        }
+
         if (dialog == RepairDialog.Crack)
         {
             Complete();
@@ -103,20 +109,23 @@ sealed class RepairCounter
         if (stock == BrickStock.Absent)
         {
             visibleStockStreak = 0;
-            if (lastVisibleStock is not (BrickStock.One or BrickStock.Two))
+            // 3개 이상 표기가 보이다가 사라진 것은 목록이 스크롤된 것이다.
+            if (lastVisibleStock == BrickStock.QuantityVisible)
             {
                 absentSince = TimeSpan.MinValue;
                 return;
             }
+
             if (absentSince == TimeSpan.MinValue)
                 absentSince = time;
-            else if (time - absentSince >= TimeSpan.FromSeconds(3))
+            else if (!NeedsBricks && time - absentSince >= TimeSpan.FromSeconds(1))
             {
-                if (!NeedsBricks)
-                {
-                    NeedsBricks = true;
-                    autoStockTriggered = true;
-                }
+                NeedsBricks = true;
+                autoStockTriggered = true;
+                string reason = lastVisibleStock is BrickStock.One or BrickStock.Two
+                    ? "소지품에서 벽돌 항목이 사라짐"
+                    : "소지품에서 벽돌 항목이 보이지 않음";
+                Write(time, "재구매 시점", reason, $"국내성 털보네대장간에서 {purchaseQuantity}개 구매");
             }
             return;
         }
@@ -136,6 +145,28 @@ sealed class RepairCounter
         {
             visibleStockStreak = 0;
         }
+    }
+
+    public void EnsureSupply(TimeSpan time)
+    {
+        if (NeedsBricks)
+            return;
+
+        NeedsBricks = true;
+        autoStockTriggered = false;
+        Write(time, "재구매 시점", "국내성에서 벽돌 항목이 없음", "털보네대장간으로 이동");
+    }
+
+    public void NoteOutOfBricks(TimeSpan time)
+    {
+        if (NeedsBricks)
+            return;
+
+        NeedsBricks = true;
+        autoStockTriggered = false;
+        Refills++;
+        consumedSinceSupply = 0;
+        Write(time, "재구매 시점", "벽돌이 없다는 문구", "재고 판독과 무관");
     }
 
     public void MarkSupplied()

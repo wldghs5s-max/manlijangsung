@@ -7,13 +7,16 @@ const int brickPurchaseQuantity = 100;
 const int questTarget = 10_000;
 const string defaultRecording = "public/만리장성수리.mp4";
 const string usage =
-    "사용법: BonghwangWall.exe [--verify] [--pilot] [--live] [--dry-run] [--window 제목 | --screen] [영상.mp4]\n" +
+    "사용법: BonghwangWall.exe [--verify] [--pilot] [--rehearse] [--live] [--snapshot] [--dry-run] [--window 제목 | --screen] [영상.mp4]\n" +
     "인자 없이 실행하면 실시간 대기 모드로 시작합니다. (F11: 시작/일시정지, END: 종료)";
 
 bool noArgs = args.Length == 0;
 bool verify = false;
 bool pilot = false;
-bool live = noArgs && OperatingSystem.IsWindows();
+bool rehearse = false;
+bool where = false;
+bool live = noArgs;
+bool snapshot = false;
 bool dryRun = false;
 bool screenOnly = false;
 string? windowTitle = null;
@@ -36,9 +39,47 @@ for (int i = 0; i < args.Length; i++)
         pilot = true;
         continue;
     }
+    if (arg == "--rehearse")
+    {
+        rehearse = true;
+        continue;
+    }
+    if (arg == "--squirrel-study" && i + 1 < args.Length)
+    {
+        string studyPath = args[++i];
+        int studyStep = i + 1 < args.Length && int.TryParse(args[i + 1], out int parsedStep) ? parsedStep : 1;
+        if (studyStep != 1 || (i + 1 < args.Length && args[i + 1] == "1"))
+            i++;
+        BundledFiles.Prepare();
+        return SquirrelStudy.Run(studyPath, Math.Max(1, studyStep));
+    }
+    if (arg == "--pump-test")
+        return SquirrelFramePump.SelfTest();
+    if (arg == "--capture-bench")
+    {
+        // 게임 창을 읽기만 한다. 클릭이나 키 입력은 보내지 않는다.
+        nint benchWindow = MacBridge.Find("MapleStory Worlds");
+        using var benchFrame = new Mat();
+        var benchClock = System.Diagnostics.Stopwatch.StartNew();
+        int benchOk = 0;
+        for (int b = 0; b < 30; b++)
+            benchOk += MacBridge.Capture(benchWindow, benchFrame) ? 1 : 0;
+        Console.WriteLine($"캡처 {benchOk}/30 평균 {benchClock.Elapsed.TotalMilliseconds / 30:0.0}ms 크기 {benchFrame.Width}x{benchFrame.Height}");
+        return 0;
+    }
+    if (arg == "--where")
+    {
+        where = true;
+        continue;
+    }
     if (arg == "--live")
     {
         live = true;
+        continue;
+    }
+    if (arg == "--snapshot")
+    {
+        snapshot = true;
         continue;
     }
     if (arg == "--dry-run")
@@ -68,6 +109,9 @@ try
 {
     BundledFiles.Prepare();
 
+    if (snapshot)
+        return LiveRunner.Snapshot();
+
     if (live)
         return LiveRunner.Run(new LiveOptions
         {
@@ -79,6 +123,12 @@ try
 
     if (pilot)
         return RunPilot();
+
+    if (where)
+        return RunWhere();
+
+    if (rehearse)
+        return RunRehearsal();
 
     string path = Path.GetFullPath(recording ?? defaultRecording);
     if (!File.Exists(path))
@@ -100,6 +150,8 @@ try
 
     double fps = capture.Fps;
     int frameIndex = 0;
+    string? lastEarlyAnswer = null;
+    string? lastCommittedAnswer = null;
     do
     {
         double seconds = capture.Get(VideoCaptureProperties.PosMsec) / 1000;
@@ -113,6 +165,18 @@ try
         var timestamp = TimeSpan.FromSeconds(seconds);
         counter.Observe(screen, frame, timestamp);
         puzzles.Observe(frame, timestamp);
+        if (puzzles.TryCurrentAnswer(timestamp, out string earlyAnswer, out string earlyDetail)
+            && earlyAnswer != lastEarlyAnswer)
+        {
+            lastEarlyAnswer = earlyAnswer;
+            Console.WriteLine($"문자 잠정 {earlyAnswer} | {timestamp:hh\\:mm\\:ss\\.fff} | {earlyDetail}");
+        }
+        if (puzzles.TryCommittedAnswer(timestamp, out string committedAnswer, out string committedDetail)
+            && committedAnswer != lastCommittedAnswer)
+        {
+            lastCommittedAnswer = committedAnswer;
+            Console.WriteLine($"문자 입력가능 {committedAnswer} | {timestamp:hh\\:mm\\:ss\\.fff} | {committedDetail}");
+        }
         frameIndex++;
     }
     while (capture.Read(frame) && !frame.Empty());
@@ -131,6 +195,115 @@ catch (Exception error)
         Console.ReadLine();
     }
     return 1;
+}
+
+static int RunWhere()
+{
+    if (!OperatingSystem.IsMacOS())
+    {
+        Console.WriteLine("클릭 좌표 확인은 맥에서만 합니다.");
+        return 0;
+    }
+    if (!MacBridge.ClickPlaceSelfTest())
+    {
+        Console.WriteLine("실패 화면 밖 창 좌표를 화면 안 좌표보다 골랐습니다.");
+        return 4;
+    }
+    Console.WriteLine("좌표 선택 검증 통과 | 화면 밖 (-941,-485) 대신 화면 안 (6,64)");
+
+    nint window = MacBridge.Find("MapleStory Worlds");
+    if (window == 0)
+    {
+        Console.WriteLine("실패 게임 창을 찾지 못했습니다.");
+        return 4;
+    }
+    string described = MacBridge.Describe(window);
+    Console.WriteLine("게임 창 " + described);
+    if (described.Contains("(-", StringComparison.Ordinal))
+    {
+        Console.WriteLine("실패 게임 창이 화면 밖 좌표로 남아 있습니다.");
+        return 4;
+    }
+    using var frame = new OpenCvSharp.Mat();
+    if (!MacBridge.Capture(window, frame))
+    {
+        Console.WriteLine("실패 게임 창을 캡처하지 못했습니다.");
+        return 4;
+    }
+    if (!MacBridge.TryMapPoint(window, 851, 461, out double screenX, out double screenY))
+    {
+        Console.WriteLine("실패 다람쥐 클릭 좌표가 화면 밖에 있습니다.");
+        return 4;
+    }
+    Console.WriteLine($"다람쥐 예시 (851,461) -> 화면 ({screenX:0},{screenY:0})");
+    return 0;
+}
+
+static int RunRehearsal()
+{
+    Console.WriteLine("미니게임 리허설 | 다람쥐 영상, 실전 정지화면, 문자 허풍선 영상");
+    var failures = new List<string>();
+    if (OperatingSystem.IsMacOS() && !MacBridge.ClickPlaceSelfTest())
+        failures.Add("화면 밖 창 좌표를 화면 안 좌표보다 골랐습니다.");
+    SquirrelTracker.Check(failures);
+    failures.AddRange(RehearseCharacters("public/허풍선영상.mp4"));
+    failures.AddRange(RehearseCharacters("public/허풍선영상2.mp4"));
+    failures.AddRange(RehearseCharacters("public/만리장성수리.mp4"));
+    foreach (string failure in failures)
+        Console.WriteLine("실패 " + failure);
+    if (failures.Count == 0)
+        Console.WriteLine("미니게임 리허설 통과");
+    return failures.Count == 0 ? 0 : 4;
+}
+
+static List<string> RehearseCharacters(string recording)
+{
+    string path = Path.GetFullPath(recording);
+    if (!File.Exists(path))
+        return [$"{recording} 없음"];
+
+    using var video = File.OpenRead(path);
+    using var capture = new VideoCapture(video, VideoCaptureAPIs.FFMPEG, []);
+    using var frame = new Mat();
+    if (!capture.IsOpened())
+        return [$"{recording} 을 열 수 없음"];
+
+    using var puzzles = new CharacterPuzzleReader(Path.GetFileName(path));
+    double fps = capture.Fps;
+    int index = 0;
+    bool opened = false;
+    string? lastAnswer = null;
+    while (capture.Read(frame) && !frame.Empty())
+    {
+        double seconds = capture.Get(VideoCaptureProperties.PosMsec) / 1000;
+        if (!double.IsFinite(seconds) || seconds < 0 || (seconds == 0 && index > 0))
+            seconds = fps > 1 ? index / fps : index / 30.0;
+        var time = TimeSpan.FromSeconds(seconds);
+        puzzles.Observe(frame, time);
+        if (puzzles.IsOpen)
+            opened = true;
+        if (puzzles.TryCommittedAnswer(time, out string answer, out string detail) && answer != lastAnswer)
+        {
+            lastAnswer = answer;
+            Console.WriteLine($"문자 {Path.GetFileName(path)} | {time:hh\\:mm\\:ss\\.fff} | {answer} | {detail}");
+        }
+        index++;
+    }
+    puzzles.Complete();
+    Console.WriteLine($"문자 {Path.GetFileName(path)} | 열림={opened} | 판독 {puzzles.Readings.Count}건");
+    foreach (CharacterReading reading in puzzles.Readings)
+        Console.WriteLine($"문자 결과 {reading.FileName} | {reading.Attempt}회차 | {reading.Candidate}");
+
+    if (Path.GetFileName(path) == "만리장성수리.mp4")
+        return opened ? ["걷는 성벽 영상을 문자 허풍선으로 열었습니다."] : [];
+
+    var failures = new List<string>();
+    if (!opened)
+        failures.Add($"{Path.GetFileName(path)} 문자 허풍선을 열지 못했습니다.");
+    int compared = CompareReadings(puzzles.Readings);
+    if (compared != 0)
+        failures.Add($"{Path.GetFileName(path)} 문자 판독이 기록된 정답과 다릅니다.");
+    return failures;
 }
 
 static int RunPilot()

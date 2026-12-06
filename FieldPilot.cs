@@ -41,7 +41,10 @@ sealed record FieldView(
     SmithyDialogState SmithyDialog = SmithyDialogState.None,
     BrickStock Stock = BrickStock.Unknown,
     bool ReturnConfirmOpen = false,
-    bool PuzzleOpen = false);
+    bool PuzzleOpen = false,
+    bool SquirrelOpen = false,
+    bool UnknownInterior = false,
+    (int X, int Y)? GuknaeSecretaryAt = null);
 
 sealed record FieldCommand(
     FieldKey? Hold,
@@ -53,6 +56,9 @@ sealed record FieldCommand(
 sealed class FieldPilot
 {
     private static readonly TimeSpan TapGap = TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan SecretaryChoiceGap = TimeSpan.FromMilliseconds(900);
+    private static readonly TimeSpan SecretaryKeyCheck = TimeSpan.FromMilliseconds(2000);
+    private static readonly TimeSpan SecretaryMouseGap = TimeSpan.FromMilliseconds(1600);
     private static readonly TimeSpan NumberGap = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan DashGap = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan DialogTapGap = TimeSpan.FromMilliseconds(350);
@@ -78,7 +84,7 @@ sealed class FieldPilot
     ];
 
     private static readonly (int X, int Y) JanganGate = (115, 7);
-    private static readonly ClickTarget ReturnYesClick = new(700, 424);
+    private static readonly (int X, int Y)[] ReturnYesPoints = [(700, 424), (660, 424), (740, 424), (700, 390), (760, 450)];
     private static readonly ClickTarget SmithNpcClick = new(785, 226, DoubleClick: true);
     private static readonly ClickTarget SmithBuyButtonClick = new(960, 606);
     private static readonly ClickTarget SmithBrickRowClick = new(800, 464);
@@ -86,6 +92,9 @@ sealed class FieldPilot
     private static readonly ClickTarget SmithQuantityFieldClick = new(960, 600);
     private static readonly ClickTarget SmithQuantityOkClick = new(780, 658);
     private static readonly ClickTarget WallFromJanganClick = new(500, 304);
+    private static readonly ClickTarget RepairNextClick = new(959, 723);
+    private static readonly ClickTarget RepairQuitClick = new(1134, 722);
+    private static readonly TimeSpan PuzzleRepairClickGap = TimeSpan.FromMilliseconds(80);
 
     private readonly Random random;
     private readonly HashSet<string>? allowedWalls;
@@ -121,9 +130,14 @@ sealed class FieldPilot
     private (string Map, int X, int Y)? lastEscapeAnchor;
     private readonly Queue<(TimeSpan At, string Map, int X, int Y)> recentWallSteps = new();
     private int supplyIssued;
+    private int supplyChoiceRepeats;
+    private bool secretaryUsingMouse;
+    private int secretaryMouseTries;
+    private TimeSpan secretaryMouseAt = TimeSpan.MinValue;
     private TimeSpan supplyAt = TimeSpan.MinValue;
     private TimeSpan lastDash = TimeSpan.MinValue;
     private TimeSpan lastDialogTap = TimeSpan.MinValue;
+    private int dialogDismissTries;
 
     private int smithWaypointIndex;
     private int buyStep;
@@ -144,6 +158,7 @@ sealed class FieldPilot
     private int worldMapStep;
     private TimeSpan worldMapAt = TimeSpan.MinValue;
     private int returnConfirmStep;
+    private int returnYesShift;
     private TimeSpan returnConfirmAt = TimeSpan.MinValue;
 
     private string? lastMap;
@@ -294,18 +309,42 @@ sealed class FieldPilot
 
     private FieldCommand DecideCore(FieldView view)
     {
+        if (!view.RepairDialogOpen)
+            dialogDismissTries = 0;
+
+        if (view.SquirrelOpen && !view.RepairDialogOpen)
+        {
+            ResetStuck(view.Now);
+            return Wait("다람쥐 도토리를 따라가는 중");
+        }
+
         if (view.RepairDialogOpen)
         {
             ResetStuck(view.Now);
-            if (lastDialogTap == TimeSpan.MinValue || view.Now - lastDialogTap >= DialogTapGap)
+            bool hurry = view.PuzzleOpen || view.SquirrelOpen;
+            TimeSpan gap = hurry ? PuzzleRepairClickGap : DialogTapGap;
+            if (lastDialogTap == TimeSpan.MinValue || view.Now - lastDialogTap >= gap)
             {
                 lastDialogTap = view.Now;
-                string repairReason = view.PuzzleOpen
-                    ? "허풍선 중 수리 창을 먼저 넘김"
-                    : "수리 대화창을 다음으로 넘김";
-                return new FieldCommand(null, FieldKey.Enter, false, repairReason);
+                if (hurry)
+                {
+                    // 허풍선이 키보드를 먹는 동안에는 문구의 QUIT를 마우스로 바로 누른다.
+                    // 한 번에 안 닫히면 NEXT로 한 장 넘긴 뒤 다시 QUIT를 누른다.
+                    bool quit = dialogDismissTries % 2 == 0;
+                    dialogDismissTries++;
+                    ClickTarget click = quit ? RepairQuitClick : RepairNextClick;
+                    string which = quit ? "QUIT" : "NEXT";
+                    string repairReason = view.SquirrelOpen
+                        ? $"다람쥐 옆 수리 문구를 마우스로 {which}"
+                        : $"허풍선 중 수리 문구를 마우스로 {which}";
+                    return new FieldCommand(null, null, false, repairReason, click);
+                }
+
+                return new FieldCommand(null, FieldKey.Enter, false, "수리 대화창을 다음으로 넘김");
             }
-            return Wait(view.PuzzleOpen ? "허풍선 전에 수리 창 처리 대기" : "수리 대화창 처리 대기");
+            return Wait(view.SquirrelOpen
+                ? "다람쥐 옆 수리 문구 처리 대기"
+                : view.PuzzleOpen ? "허풍선 전에 수리 창 처리 대기" : "수리 대화창 처리 대기");
         }
 
         if (view.PuzzleOpen)
@@ -320,6 +359,12 @@ sealed class FieldPilot
             return Wait("외부 UI가 열려 이동과 풍신보를 멈춤");
         }
 
+        if (view.UnknownInterior)
+        {
+            ResetStuck(view.Now);
+            return HoldKey(FieldKey.Down, view.Now, "알 수 없는 실내에서 내려가 퇴장", allowDash: false);
+        }
+
         if (phase == SupplyPhase.Patrol && view.NeedsBricks)
         {
             phase = SupplyPhase.ToGuknae;
@@ -327,6 +372,8 @@ sealed class FieldPilot
             supplyAt = TimeSpan.MinValue;
             returnConfirmStep = 0;
             returnConfirmAt = TimeSpan.MinValue;
+            secretaryUsingMouse = false;
+            secretaryMouseTries = 0;
             ResetStuck(view.Now);
         }
 
@@ -370,23 +417,17 @@ sealed class FieldPilot
                     break;
                 }
                 if (view.ReturnConfirmOpen)
-                    return DecideReturnConfirm(view.Now);
-                returnConfirmStep = 0;
-                if (supplyIssued == 0)
-                    return Issue(view.Now, FieldKey.Secretary, "벽돌이 없어 국내성 비서를 연다");
-                if (view.Now - supplyAt < TapGap)
-                    return Wait("국내성 비서 선택 대기");
-                if (supplyIssued == 1)
-                    return Issue(view.Now, FieldKey.Guknae, "국내성 비서를 사용");
-                if (view.Now - supplyAt >= RetryTimeout)
                 {
-                    supplyIssued = 0;
-                    break;
+                    secretaryUsingMouse = false;
+                    secretaryMouseTries = 0;
+                    return DecideReturnConfirm(view.Now);
                 }
-                return Wait("국내성 도착 대기");
+                returnConfirmStep = 0;
+                return DecideGuknaeSecretary(view);
 
             case SupplyPhase.BlinkWest:
-                if (view.Map == WallAtlas.Guknae && view.X is int bx && bx <= 40 && view.Y is int by && by is >= 90 and <= 130 && supplyIssued >= 3)
+                bool atWestGate = view.Map == WallAtlas.Guknae && view.X is int bx && bx <= 40 && view.Y is int by && by is >= 90 and <= 115;
+                if (atWestGate)
                 {
                     phase = SupplyPhase.WalkSmith;
                     supplyIssued = 0;
@@ -436,55 +477,18 @@ sealed class FieldPilot
                 if (view.Map != WallAtlas.Guknae || view.X is not int sx || view.Y is not int sy)
                     return Wait("국내성 좌표 대기");
 
-                while (smithWaypointIndex < SmithPath.Length - 1)
+                // 건물 남쪽은 다른 가게 문이 있다. 서문으로 귀환한 뒤 북쪽 도로를 따라간다.
+                if (sy >= 126)
                 {
-                    (int wx, int wy) = SmithPath[smithWaypointIndex];
-                    if (Math.Max(Math.Abs(wx - sx), Math.Abs(wy - sy)) > 2)
-                        break;
-                    smithWaypointIndex++;
-                }
-                if (sx >= 48 && sy >= 115 && smithWaypointIndex < SmithPath.Length - 1)
-                    smithWaypointIndex = SmithPath.Length - 1;
-                else if (sx >= 38 && sy >= 118 && smithWaypointIndex < 3)
-                    smithWaypointIndex = 3;
-
-                // 입구 앞에서는 풍신보가 문을 지나치므로 걸어서 올라간다.
-                if (sx == 59 && sy is >= 120 and <= 124)
-                    return HoldKey(FieldKey.Up, view.Now, "털보네대장간 문으로 걸어 입장", allowDash: false);
-
-                // 건물 벽(y <= 121)을 옆으로 따라가지 않고, 아래 도로로 먼저 내려온다.
-                if (sx is >= 50 and <= 66 && sy <= 121 && sx != 59)
-                    return MoveTowardWithStuck(view.Map, sx, sy, sx, 123, view.Now, "대장간 건물 벽에서 아래쪽 도로로 이동", blockMap: null, allowDash: false);
-
-                (int tx, int ty) = SmithPath[smithWaypointIndex];
-                bool nearSmith = Math.Max(Math.Abs(sx - 59), Math.Abs(sy - 121)) <= 16;
-                if (smithWaypointIndex == SmithPath.Length - 1
-                    && sy is >= 122 and <= 124
-                    && Math.Abs(sx - 59) <= 4
-                    && sx != 59)
-                {
-                    if (lastMap != view.Map || lastX != sx || lastY != sy)
-                    {
-                        lastMap = view.Map;
-                        lastX = sx;
-                        lastY = sy;
-                        lastMovedAt = view.Now;
-                    }
-                    else if (lastMovedAt != TimeSpan.MinValue && view.Now - lastMovedAt >= TimeSpan.FromMilliseconds(1200))
-                    {
-                        return MoveTowardWithStuck(view.Map, sx, sy, 59, sy == 122 ? 123 : 124, view.Now, "대장간 입구 아래 우회 정렬", blockMap: null, allowDash: false);
-                    }
-
-                    if (lastDoorStepAt == TimeSpan.MinValue || view.Now - lastDoorStepAt >= TimeSpan.FromMilliseconds(180))
-                    {
-                        lastDoorStepAt = view.Now;
-                        FieldKey stepKey = sx < 59 ? FieldKey.Right : FieldKey.Left;
-                        return new FieldCommand(null, stepKey, false, "털보네대장간 입구 아래 정밀 정렬");
-                    }
-                    return Wait("털보네대장간 입구 정렬 대기");
+                    phase = SupplyPhase.BlinkWest;
+                    supplyIssued = 0;
+                    supplyAt = TimeSpan.MinValue;
+                    smithWaypointIndex = 0;
+                    ResetStuck(view.Now);
+                    break;
                 }
 
-                return MoveTowardWithStuck(view.Map, sx, sy, tx, ty, view.Now, "털보네대장간 입구 아래로 이동", blockMap: null, allowDash: !nearSmith);
+                return WalkSmithRoute(sx, sy, view.Now);
 
             case SupplyPhase.Buy:
                 if (view.Map == WallAtlas.Guknae)
@@ -511,18 +515,13 @@ sealed class FieldPilot
                 if (view.ReturnConfirmOpen)
                     return DecideReturnConfirm(view.Now);
                 returnConfirmStep = 0;
-                if (supplyIssued == 0)
-                    return Issue(view.Now, FieldKey.Secretary, "장안성 비서를 연다");
-                if (view.Now - supplyAt < TapGap)
-                    return Wait("장안성 비서 선택 대기");
-                if (supplyIssued == 1)
-                    return Issue(view.Now, FieldKey.Jangan, "장안성 비서를 사용");
-                if (view.Now - supplyAt >= RetryTimeout)
-                {
-                    supplyIssued = 0;
-                    break;
-                }
-                return Wait("장안성 도착 대기");
+                return ChooseSecretary(
+                    view.Now,
+                    FieldKey.Jangan,
+                    "장안성 비서를 연다",
+                    "장안성 비서 선택 대기",
+                    "장안성 비서를 사용",
+                    "장안성 도착 대기");
 
             case SupplyPhase.BlinkNorth:
                 if (view.Map == WallAtlas.Jangan && view.Y is int ny && ny <= 25 && supplyIssued >= 3)
@@ -752,9 +751,15 @@ sealed class FieldPilot
         supplyAt = now;
         if (returnConfirmStep == 0 || now - returnConfirmAt >= TimeSpan.FromMilliseconds(1500))
         {
+            int index = returnConfirmStep == 0
+                ? 0
+                : (returnYesShift % (ReturnYesPoints.Length - 1)) + 1;
+            if (returnConfirmStep != 0)
+                returnYesShift++;
             returnConfirmStep = 1;
             returnConfirmAt = now;
-            return new FieldCommand(null, null, false, "귀환 확인창에서 예 선택", ReturnYesClick);
+            (int x, int y) = ReturnYesPoints[index];
+            return new FieldCommand(null, null, false, "귀환 확인창에서 예 선택", new ClickTarget(x, y));
         }
         if (returnConfirmStep == 1 && now - returnConfirmAt >= TimeSpan.FromMilliseconds(200))
         {
@@ -1563,6 +1568,64 @@ sealed class FieldPilot
         _ => (0, 0)
     };
 
+    private FieldCommand WalkSmithRoute(int sx, int sy, TimeSpan now)
+    {
+        // 벽돌을 사러 갈 때는 풍신보를 쓰지 않는다. 서문 도로는 y=108이고, 그 높이로 맞춘 뒤에만 다리를 건넌다.
+        while (smithWaypointIndex < SmithPath.Length - 1)
+        {
+            (int wx, int wy) = SmithPath[smithWaypointIndex];
+            bool reached = smithWaypointIndex == 0
+                ? sy == wy && sx >= wx
+                : Math.Max(Math.Abs(wx - sx), Math.Abs(wy - sy)) <= 1;
+            if (!reached)
+                break;
+            smithWaypointIndex++;
+        }
+
+        if (sx == 59 && sy is >= 120 and <= 124)
+            return HoldKey(FieldKey.Up, now, "털보네대장간 문으로 걸어 입장", allowDash: false);
+
+        // 옆벽을 따라 비비지 않고 아래 도로로만 내려온다.
+        if (sx is >= 50 and <= 66 && sy <= 121)
+            return HoldKey(FieldKey.Down, now, "대장간 벽에서 도로로 내려감", allowDash: false);
+
+        if (smithWaypointIndex == SmithPath.Length - 1
+            && sy is >= 122 and <= 124
+            && Math.Abs(sx - 59) <= 4
+            && sx != 59)
+        {
+            if (lastDoorStepAt == TimeSpan.MinValue || now - lastDoorStepAt >= TimeSpan.FromMilliseconds(180))
+            {
+                lastDoorStepAt = now;
+                FieldKey stepKey = sx < 59 ? FieldKey.Right : FieldKey.Left;
+                return new FieldCommand(null, stepKey, false, "털보네대장간 입구 아래 정밀 정렬");
+            }
+            return Wait("털보네대장간 입구 정렬 대기");
+        }
+
+        (int tx, int ty) = SmithPath[smithWaypointIndex];
+        (int ax, int ay) = smithWaypointIndex == 0 ? (sx, ty) : SmithPath[smithWaypointIndex - 1];
+        bool sameRow = ay == ty;
+        bool sameColumn = ax == tx;
+        bool matchRowFirst = sameRow || (!sameColumn && Math.Abs(tx - sx) >= Math.Abs(ty - sy));
+        FieldKey key;
+        if (matchRowFirst && sy != ty)
+            key = sy < ty ? FieldKey.Down : FieldKey.Up;
+        else if (!matchRowFirst && sx != tx)
+            key = sx < tx ? FieldKey.Right : FieldKey.Left;
+        else if (sx != tx)
+            key = sx < tx ? FieldKey.Right : FieldKey.Left;
+        else
+            key = sy < ty ? FieldKey.Down : FieldKey.Up;
+
+        string reason = ty == 108 && sy != ty
+            ? "서문 다리 높이로 이동"
+            : ty == 108
+                ? "서문 다리를 건너감"
+                : "털보네대장간으로 걸어감";
+        return HoldKey(key, now, reason, allowDash: false);
+    }
+
     private FieldCommand MoveTowardWithStuck(
         string map,
         int x,
@@ -1760,6 +1823,101 @@ sealed class FieldPilot
         _ => throw new ArgumentOutOfRangeException(nameof(digit), digit, "숫자만 입력할 수 있습니다.")
     };
 
+    private FieldCommand DecideGuknaeSecretary(FieldView view)
+    {
+        if (secretaryUsingMouse)
+            return DecideSecretaryMouse(view);
+
+        if (supplyIssued >= 2
+            && view.Now - supplyAt >= SecretaryKeyCheck
+            && view.GuknaeSecretaryAt is not null)
+        {
+            secretaryUsingMouse = true;
+            secretaryMouseTries = 0;
+            secretaryMouseAt = TimeSpan.MinValue;
+            return DecideSecretaryMouse(view);
+        }
+
+        return ChooseSecretary(
+            view.Now,
+            FieldKey.Guknae,
+            "벽돌이 없어 국내성 비서를 연다",
+            "국내성 비서 선택 대기",
+            "국내성 비서를 사용",
+            "국내성 도착 대기");
+    }
+
+    private FieldCommand DecideSecretaryMouse(FieldView view)
+    {
+        if (view.GuknaeSecretaryAt is not (int x, int y))
+        {
+            if (secretaryMouseAt != TimeSpan.MinValue && view.Now - secretaryMouseAt >= TimeSpan.FromSeconds(1))
+            {
+                secretaryUsingMouse = false;
+                supplyIssued = 0;
+                supplyChoiceRepeats = 0;
+                return Wait("아이템 창에서 국내성비서를 못 찾아 단축키로 돌아감");
+            }
+
+            if (secretaryMouseAt == TimeSpan.MinValue)
+                secretaryMouseAt = view.Now;
+            return Wait("아이템 창에서 국내성비서를 찾는 중");
+        }
+
+        if (secretaryMouseTries >= 3)
+        {
+            secretaryUsingMouse = false;
+            secretaryMouseTries = 0;
+            supplyIssued = 0;
+            supplyChoiceRepeats = 0;
+            supplyAt = view.Now;
+            return Wait("국내성비서 더블클릭 후에도 귀환 창이 없어 단축키를 다시 누름");
+        }
+
+        if (secretaryMouseTries > 0 && view.Now - secretaryMouseAt < SecretaryMouseGap)
+            return Wait("국내성비서 사용 결과 확인 대기");
+
+        secretaryMouseTries++;
+        secretaryMouseAt = view.Now;
+        return new FieldCommand(
+            null,
+            null,
+            false,
+            "단축키가 안 먹어 아이템 창의 국내성비서를 더블클릭",
+            new ClickTarget(x, y, DoubleClick: true));
+    }
+
+    private FieldCommand ChooseSecretary(TimeSpan now, FieldKey choice, string opening, string waiting, string usingItem, string arrived)
+    {
+        if (supplyIssued == 0)
+        {
+            supplyChoiceRepeats = 0;
+            return Issue(now, FieldKey.Secretary, opening);
+        }
+
+        if (supplyIssued == 1)
+        {
+            if (now - supplyAt < SecretaryChoiceGap)
+                return Wait(waiting);
+            return Issue(now, choice, usingItem);
+        }
+
+        if (now - supplyAt < RetryTimeout)
+            return Wait(arrived);
+
+        // 사용할 물건은? 이 이미 떠 있으면 U를 다시 누르면 목록이 닫힌다. M만 다시 누른다.
+        if (supplyChoiceRepeats < 2)
+        {
+            supplyChoiceRepeats++;
+            supplyAt = now;
+            return new FieldCommand(null, choice, false, usingItem);
+        }
+
+        supplyIssued = 0;
+        supplyChoiceRepeats = 0;
+        return Issue(now, FieldKey.Secretary, opening);
+    }
+
     private FieldCommand Issue(TimeSpan now, FieldKey key, string reason)
     {
         supplyIssued++;
@@ -1806,15 +1964,22 @@ sealed class FieldInput : IDisposable
 
     public FieldKey? ActiveHold { get; private set; }
 
+    private bool SendEnabled => !dryRun && (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS());
+
+    private bool TargetFocused =>
+        targetWindow == 0 || (OperatingSystem.IsMacOS()
+            ? MacBridge.IsFront(targetWindow)
+            : GetForegroundWindow() == targetWindow);
+
     public void Apply(FieldCommand command)
     {
-        if (!OperatingSystem.IsWindows() || dryRun)
+        if (!SendEnabled)
         {
             ActiveHold = command.Hold;
             return;
         }
 
-        if (targetWindow != 0 && GetForegroundWindow() != targetWindow)
+        if (!TargetFocused)
         {
             ReleaseAll();
             return;
@@ -1848,7 +2013,11 @@ sealed class FieldInput : IDisposable
         }
 
         if (command.Tap is FieldKey tap)
+        {
+            if (tap is FieldKey.Secretary or FieldKey.Guknae or FieldKey.Jangan)
+                WakeSecretaryTarget(tap == FieldKey.Secretary);
             Tap(tap);
+        }
         if (command.Dash)
         {
             Tap(FieldKey.Dash);
@@ -1865,42 +2034,229 @@ sealed class FieldInput : IDisposable
         if (ActiveHold is not FieldKey held)
             return;
 
-        if (OperatingSystem.IsWindows() && !dryRun)
+        if (SendEnabled)
             SendKey(held, keyUp: true);
         ActiveHold = null;
     }
 
-    public void ClickScreen(int x, int y)
+    // 다람쥐 클릭. 게임 창이 앞에 없으면 누르지 않는다(맥에서는 맨 앞 앱에 클릭이 들어가 다른 앱을 누르게 된다).
+    // false를 돌려주면 부른 쪽이 다음 프레임에 다시 누른다.
+    public bool ClickScreen(int x, int y)
     {
-        if (!OperatingSystem.IsWindows() || dryRun)
-            return;
+        if (!SendEnabled)
+            return false;
+        if (!TargetFocused)
+        {
+            LastClickNote = "게임 창이 키보드 초점을 갖지 않음";
+            return false;
+        }
         ReleaseAll();
-        PerformClick(new ClickTarget(x, y));
+        return PerformClick(new ClickTarget(x, y));
     }
 
-    public void TypePuzzleAnswer(string answer)
-    {
-        if (!OperatingSystem.IsWindows() || dryRun || answer.Length == 0)
-            return;
-        if (targetWindow != 0 && GetForegroundWindow() != targetWindow)
-            return;
+    // 마지막으로 나가지 않은 클릭의 까닭(로그용).
+    public string LastClickNote { get; private set; } = "";
 
+    public bool TypePuzzleAnswer(string answer)
+    {
+        bool ok = TypePuzzleText(answer, 0, false, out _) && ClickPuzzleOk();
+        RestoreEnglish();
+        return ok;
+    }
+
+    // 답을 칸에 넣는다. OK는 누르지 않는다(칸에 다 들어갔는지 화면으로 본 뒤 ClickPuzzleOk).
+    // 12/5 21:25, 12/6 00:12 실전: 시스템(TIS)은 두벌식이라고 답했는데 게임 칸에는 "wlscjd", "rnsjrk"(영문 자판)가 들어갔고,
+    // 00:12 2회차에는 영문으로 친 자모 키가 게임 단축키로 새어 MAIL 창이 열렸다. 이 프로세스가 읽는 입력 소스 값은
+    // 오래된 값일 수 있어 "두벌식"이라는 답을 믿을 수 없다. 그래서 입력기와 상관없는 방법을 먼저 쓴다.
+    // - recover 0: 붙여넣기. 답을 클립보드에 넣고 입력칸에 Cmd+V. 자모 키를 누르지 않는다.
+    //   클립보드는 쓰기만 하고 되돌리지 않는다(macOS 26은 프로그램이 클립보드를 읽으면 허용 창을 띄운다). 무인 실행 뒤 클립보드에는 마지막 답이 남는다.
+    // - recover 1: 12/4~5에 잘 되던 원래 순서. 입력칸을 누르고 비운 뒤 두벌식으로 바꾸고 80ms 뒤 친다.
+    // - recover 2: ABC로 갔다가 두벌식을 다시 고르고 더 기다린 뒤 친다.
+    // (프로그램이 보낸 Ctrl+Space는 입력 소스 단축키로 먹지 않았고, 뒤에서 다른 앱을 앞으로 가져오는 것도 무시됐다. 12/6 시험)
+    // 치고 나서 바로 영문으로 되돌리지 않는다. 칸 확인과 OK가 끝난 뒤 RestoreEnglish로 되돌린다.
+    // wholeWord: 글자마다 →로 확정하지 않고 여섯 글자의 자모를 이어서 친 뒤 마지막에 한 번만 확정한다.
+    // 두벌식은 모든 글자가 자음으로 시작해서 이어 쳐도 글자 나눔이 하나로 정해진다.
+    // 19:48 "여귀세ㅅ", 22:19 "구마불ㅋ"처럼 글자 중간에서 칸이 멈춘 뒤 다시 칠 때 쓴다.
+    public bool TypePuzzleText(string answer, int recover, bool wholeWord, out string imeNote)
+    {
+        imeNote = "";
+        if (!SendEnabled || answer.Length == 0 || !TargetFocused)
+            return false;
+
+        if (OperatingSystem.IsMacOS())
+        {
+            ReleaseAll();
+            MacBridge.ReleaseModifiers();
+            if (recover == 0)
+            {
+                if (!ClearPuzzleField())
+                    return false;
+                string hangulOnly = new(answer.Where(c => c is >= '\uAC00' and <= '\uD7A3').ToArray());
+                if (!TargetFocused)
+                {
+                    imeNote = "붙여넣기 직전 게임 창이 앞에 없음";
+                    return false;
+                }
+                if (MacBridge.PasteText(hangulOnly))
+                {
+                    Thread.Sleep(200);
+                    imeNote = "붙여넣기(Cmd+V, 입력기 안 거침)";
+                    return true;
+                }
+                imeNote = "붙여넣기 실패, 두벌식으로 침 | ";
+            }
+            if (recover >= 2)
+            {
+                MacBridge.UseEnglish();
+                Thread.Sleep(200);
+            }
+            // 원래 순서: 입력칸을 먼저 눌러 커서를 두고 비운 뒤 두벌식으로 바꾼다.
+            if (!ClearPuzzleField())
+                return false;
+            // F18에 유니코드만 실으면 게임은 완성 글자를 받지 않고 빈 칸 ㅁ을 글자 수만큼 남긴다.
+            // 두벌식이 실제로 잡힌 뒤에 자모 키를 누르고, 잡히지 않으면 ㅁ을 넣지 않고 멈춘다.
+            bool hangul = MacBridge.TryUseHangul(out string message);
+            Thread.Sleep(recover >= 2 ? 400 : 80);
+            imeNote += $"입력기 {message}";
+            if (!hangul)
+                return false;
+            if (!TargetFocused)
+            {
+                imeNote += " | 치기 직전 게임 창이 앞에 없음";
+                return false;
+            }
+            if (wholeWord)
+            {
+                TypeDubeolsik(HangulKeyboard.ToDubeolsik(answer));
+                Thread.Sleep(80);
+                CompleteHangulComposition();
+                Thread.Sleep(200);
+                imeNote += " | 이어치기";
+                return true;
+            }
+            foreach (char syllable in answer)
+            {
+                if (syllable is < '\uAC00' or > '\uD7A3')
+                    continue;
+                TypeDubeolsik(HangulKeyboard.ToDubeolsik(syllable.ToString()));
+                Thread.Sleep(40);
+                CompleteHangulComposition();
+                Thread.Sleep(50);
+            }
+            Thread.Sleep(160);
+            return true;
+        }
+
+        ClearPuzzleField();
+        EnsureHangulIme();
+        Thread.Sleep(150);
+        foreach (char syllable in answer)
+        {
+            if (syllable is < '\uAC00' or > '\uD7A3')
+                continue;
+            TypeDubeolsik(HangulKeyboard.ToDubeolsik(syllable.ToString()));
+            Thread.Sleep(80);
+            CompleteHangulComposition();
+            Thread.Sleep(80);
+        }
+        Thread.Sleep(160);
+        return true;
+    }
+
+    // 게임 창이 앞에 없으면 앞으로 가져온다. 허풍선은 멈추면 시간 초과로 계정이 막히므로 창을 직접 잡는다.
+    public void BringToFront()
+    {
+        if (targetWindow == 0 || TargetFocused)
+            return;
+        if (OperatingSystem.IsMacOS())
+        {
+            MacBridge.Wake(targetWindow);
+            Thread.Sleep(200);
+            if (!TargetFocused)
+            {
+                MacBridge.FocusTitleBar(targetWindow);
+                Thread.Sleep(250);
+            }
+            return;
+        }
+        SetForegroundWindow(targetWindow);
+        Thread.Sleep(200);
+    }
+
+    // OK가 먹지 않을 때 입력칸에서 Enter로 제출해 본다.
+    public void PressPuzzleReturn()
+    {
+        if (!SendEnabled || !TargetFocused)
+            return;
+        // 입력칸 클릭이 막혔으면(다른 창이 덮음) Enter를 보내지 않는다. 덮은 창(자동 완성 팝업 등)이 Enter를 받는다.
+        if (!PerformClick(PuzzleFieldClick))
+            return;
+        Thread.Sleep(120);
+        TapVirtualKey(0x0D);
+    }
+
+    // OK와 Enter가 모두 먹지 않을 때 누르는 판의 RETRY 버튼.
+    public bool ClickPuzzleRetry()
+    {
+        if (!SendEnabled || !TargetFocused)
+            return false;
+        return PerformClick(PuzzleRetryClick);
+    }
+
+    // 허풍선 입력이 끝난 뒤(OK를 눌렀거나 멈출 때) 영문으로 되돌린다. 비서 단축키 U/M/C가 한글로 들어가지 않게.
+    public void RestoreEnglish()
+    {
+        if (OperatingSystem.IsMacOS())
+            MacBridge.UseEnglish();
+    }
+
+    // 입력칸을 눌러 커서를 두고 백스페이스로 비운다.
+    public bool ClearPuzzleField()
+    {
+        if (!SendEnabled || !TargetFocused)
+            return false;
         ReleaseAll();
-        PerformClick(PuzzleFieldClick);
-        Thread.Sleep(60);
+        Thread.Sleep(40);
+        // 입력칸 클릭이 막혔으면 백스페이스를 보내지 않는다(커서가 칸에 없으면 다른 곳을 지운다).
+        if (!PerformClick(PuzzleFieldClick))
+            return false;
+        Thread.Sleep(120);
         for (int i = 0; i < 8; i++)
             TapVirtualKey(0x08);
-        EnsureHangulIme();
-        TypeDubeolsik(HangulKeyboard.ToDubeolsik(answer));
-        CompleteHangulComposition();
-        Thread.Sleep(80);
-        PerformClick(PuzzleOkClick);
+        return true;
+    }
+
+    public bool ClickPuzzleOk()
+    {
+        if (!SendEnabled || !TargetFocused)
+            return false;
+        return PerformClick(PuzzleOkClick);
     }
 
     public void Dispose() => ReleaseAll();
 
-    private void PerformClick(ClickTarget click)
+    private bool PerformClick(ClickTarget click)
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            if (!MacBridge.Click(targetWindow, click.X, click.Y))
+            {
+                LastClickNote = MacBridge.BlockReason();
+                return false;
+            }
+            if (click.DoubleClick)
+            {
+                Thread.Sleep(60);
+                if (!MacBridge.Click(targetWindow, click.X, click.Y))
+                {
+                    LastClickNote = MacBridge.BlockReason();
+                    return false;
+                }
+            }
+            LastClickNote = "";
+            return true;
+        }
+
         int x = click.X;
         int y = click.Y;
         if (targetWindow != 0 && GetClientRect(targetWindow, out NativeRect rect))
@@ -1922,6 +2278,7 @@ sealed class FieldInput : IDisposable
             Thread.Sleep(60);
             SendMouseClick(point.X, point.Y);
         }
+        return true;
     }
 
     private static void SendMouseClick(int screenX, int screenY)
@@ -1969,20 +2326,55 @@ sealed class FieldInput : IDisposable
 
     private static readonly ClickTarget PuzzleFieldClick = new(860, 932);
     private static readonly ClickTarget PuzzleOkClick = new(644, 987);
+    private static readonly ClickTarget PuzzleRetryClick = new(815, 987);
+
+    private static readonly ClickTarget SecretaryFocusClick = new(800, 24);
+
+    private void WakeSecretaryTarget(bool focusClick)
+    {
+        if (targetWindow == 0)
+            return;
+        if (OperatingSystem.IsMacOS())
+        {
+            // 창이 앞에 있어도 채팅 칸이 글쇠를 먹으면 U/M이 비서에 닿지 않고 그 자리에 선다.
+            // 목록을 여는 U 직전에만 제목 표시줄과 지도 이름을 눌러 글쇠를 필드로 되돌린다.
+            if (focusClick)
+            {
+                MacBridge.FocusTitleBar(targetWindow);
+                Thread.Sleep(60);
+                PerformClick(SecretaryFocusClick);
+                Thread.Sleep(60);
+            }
+            else
+            {
+                MacBridge.Wake(targetWindow);
+            }
+
+            MacBridge.UseEnglish();
+            Thread.Sleep(160);
+            return;
+        }
+
+        SetForegroundWindow(targetWindow);
+    }
 
     private static void Tap(FieldKey key)
     {
+        // 비서 단축키는 25ms면 게임이 못 받는 적이 있다. 국내성으로 안 가고 그 자리에 선다.
+        // 비영사천문(숫자판 9)도 같다. 이 키가 씹히면 메뉴 없이 다음 숫자 2가 풍신보로 나가는데, 그 자리가 (59,121) 근처라
+        // 대시 금지 구역 안이다. 그래서 비영사천문도 90ms 누른다.
+        int hold = key is FieldKey.Secretary or FieldKey.Guknae or FieldKey.Jangan or FieldKey.Blink ? 90 : 25;
         SendKey(key, keyUp: false);
-        Thread.Sleep(25);
+        Thread.Sleep(hold);
         SendKey(key, keyUp: true);
     }
 
     private static void TapVirtualKey(ushort vk)
     {
         SendVirtualKey(vk, keyUp: false);
-        Thread.Sleep(16);
+        Thread.Sleep(45);
         SendVirtualKey(vk, keyUp: true);
-        Thread.Sleep(16);
+        Thread.Sleep(35);
     }
 
     private static void TypeDubeolsik(string keys)
@@ -2010,9 +2402,9 @@ sealed class FieldInput : IDisposable
                 }
 
                 SendVirtualKey(vk, keyUp: false);
-                Thread.Sleep(18);
+                Thread.Sleep(55);
                 SendVirtualKey(vk, keyUp: true);
-                Thread.Sleep(22);
+                Thread.Sleep(45);
             }
         }
         finally
@@ -2024,6 +2416,11 @@ sealed class FieldInput : IDisposable
 
     private void EnsureHangulIme()
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            MacBridge.TryUseHangul(out _);
+            return;
+        }
         if (targetWindow == 0)
             return;
         nint context = ImmGetContext(targetWindow);
@@ -2045,6 +2442,11 @@ sealed class FieldInput : IDisposable
 
     private void CompleteHangulComposition()
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            MacBridge.CommitHangul();
+            return;
+        }
         if (targetWindow == 0)
             return;
         nint context = ImmGetContext(targetWindow);
@@ -2065,6 +2467,11 @@ sealed class FieldInput : IDisposable
         ushort vk = VirtualKey(key);
         if (vk == 0)
             return;
+        if (OperatingSystem.IsMacOS())
+        {
+            MacBridge.SendWindowsKey(vk, keyUp);
+            return;
+        }
 
         uint flags = (keyUp ? KeyEventFKeyUp : 0u) | (IsExtendedKey(key) ? KeyEventFExtendedKey : 0u);
         var input = new Input
@@ -2085,6 +2492,12 @@ sealed class FieldInput : IDisposable
 
     private static void SendVirtualKey(ushort vk, bool keyUp)
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            MacBridge.SendWindowsKey(vk, keyUp);
+            return;
+        }
+
         uint flags = keyUp ? KeyEventFKeyUp : 0u;
         var input = new Input
         {
@@ -2135,6 +2548,9 @@ sealed class FieldInput : IDisposable
 
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint window);
 
     [DllImport("user32.dll")]
     private static extern bool GetClientRect(nint hWnd, out NativeRect rect);
@@ -2241,6 +2657,8 @@ static class FieldRehearsal
         CheckPuzzleAutoLimit(failures);
         CheckRepairDialogTapsEnter(failures);
         CheckBrickRunStartsWithSecretary(failures);
+        CheckGuknaeSecretaryFallsBackToDoubleClick(failures);
+        CheckGuknaeSecretaryNameIsFound(failures);
         CheckReturnConfirmClicksYesThenEnter(failures);
         CheckBlinkUsesNumberAndEnter(failures);
         CheckSmithUsesBridge(failures);
@@ -2273,7 +2691,9 @@ static class FieldRehearsal
         CheckSmithDoorApproachDisablesDashAndAlignsPrecisely(failures);
         CheckSmithyBuyStepsDownAndClearsOnRetry(failures);
         CheckSmithyBuyClearsAfterMidTypingFlicker(failures);
-        SquirrelTracker.Check(failures);
+        SquirrelTracker.Check(failures, videos: false);
+        PuzzleField.Check(failures);
+        CheckSquirrelRecorder(failures);
         return failures;
     }
 
@@ -2293,17 +2713,32 @@ static class FieldRehearsal
             failures.Add("허풍선이 열린 동안 이동 키가 나갔습니다.");
 
         FieldCommand repairFirst = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.FromSeconds(4), RepairDialogOpen: true, PuzzleOpen: true));
-        if (repairFirst.Tap != FieldKey.Enter || repairFirst.Hold is not null || repairFirst.Dash)
-            failures.Add("허풍선과 수리가 함께 열리면 수리 창을 먼저 넘기는 엔터가 나가야 합니다.");
-        FieldCommand repairWait = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.FromSeconds(4.15), RepairDialogOpen: true, PuzzleOpen: true));
-        if (repairWait.Tap is not null || repairWait.Hold is not null)
-            failures.Add("수리 창 엔터를 연속으로 연타하면 안 됩니다.");
+        if (repairFirst.Tap is not null || repairFirst.Hold is not null || repairFirst.Dash
+            || repairFirst.Click is not ClickTarget firstQuit
+            || firstQuit.X != 1134 || firstQuit.Y != 722)
+            failures.Add("허풍선과 수리가 함께 열리면 수리 문구 QUIT를 마우스로 바로 눌러야 합니다.");
+        FieldCommand repairSoon = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.FromSeconds(4.05), RepairDialogOpen: true, PuzzleOpen: true));
+        if (repairSoon.Tap is not null || repairSoon.Click is not null || repairSoon.Hold is not null)
+            failures.Add("수리 문구 클릭을 연속으로 연타하면 안 됩니다.");
+        FieldCommand repairNext = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.FromSeconds(4.12), RepairDialogOpen: true, PuzzleOpen: true));
+        if (repairNext.Tap is not null || repairNext.Click is not ClickTarget nextClick
+            || nextClick.X != 959 || nextClick.Y != 723)
+            failures.Add("QUIT 뒤에도 수리 문구가 남아 있으면 NEXT를 마우스로 눌러야 합니다.");
         FieldCommand repairAgain = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.FromSeconds(4.5), RepairDialogOpen: true, PuzzleOpen: true));
-        if (repairAgain.Tap != FieldKey.Enter)
-            failures.Add("수리 창이 남아 있으면 허풍선 입력 전에 엔터를 다시 눌러야 합니다.");
+        if (repairAgain.Click is not ClickTarget quitAgain || quitAgain.X != 1134)
+            failures.Add("수리 문구가 계속 남아 있으면 QUIT를 다시 눌러야 합니다.");
         FieldCommand afterRepair = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.FromSeconds(5), PuzzleOpen: true));
         if (afterRepair.Tap is not null || afterRepair.Hold is not null || afterRepair.Dash)
             failures.Add("수리를 넘긴 뒤에는 허풍선 입력만 기다리고 이동하면 안 됩니다.");
+
+        var squirrelPilot = new FieldPilot(new Random(1));
+        FieldCommand squirrelRepair = squirrelPilot.Decide(new FieldView(
+            WallAtlas.Wall3, 20, 14, false, false, TimeSpan.FromSeconds(1),
+            RepairDialogOpen: true, PuzzleOpen: true, SquirrelOpen: true));
+        if (squirrelRepair.Tap is not null || squirrelRepair.Hold is not null || squirrelRepair.Dash
+            || squirrelRepair.Click is not ClickTarget squirrelQuit
+            || squirrelQuit.X != 1134)
+            failures.Add("다람쥐와 수리 문구가 같이 열리면 수리 문구 QUIT를 마우스로 눌러야 합니다.");
     }
 
     private static void CheckHangulKeystrokes(List<string> failures)
@@ -2314,6 +2749,42 @@ static class FieldRehearsal
             failures.Add("파성령연지청의 두벌식 자판 변환이 맞지 않습니다.");
         if (HangulKeyboard.ToDubeolsik("까") != "Rk" || HangulKeyboard.ToDubeolsik("의") != "dml")
             failures.Add("겹받침과 쌍자음 두벌식 변환이 맞지 않습니다.");
+    }
+
+    // 다람쥐 녹화: 판이 열린 동안 프레임을 쓰고, 닫힌 뒤 3초가 지나면 파일을 닫는지 임시 폴더에서 본다.
+    private static void CheckSquirrelRecorder(List<string> failures)
+    {
+        string temp = Path.Combine(Path.GetTempPath(), "BonghwangWall", "recorder-check-" + Environment.ProcessId);
+        string old = RunData.SwapRoot(temp);
+        try
+        {
+            using (var recorder = new SquirrelRecorder())
+            {
+                using var frame = new Mat(1080, 1920, MatType.CV_8UC3, new Scalar(30, 90, 160));
+                for (int i = 0; i < 20; i++)
+                    recorder.Observe(frame, TimeSpan.FromMilliseconds(40 * i), true);
+                for (int i = 0; i < 5; i++)
+                    recorder.Observe(frame, TimeSpan.FromMilliseconds(800 + (1000 * i)), false);
+                Thread.Sleep(500);
+            }
+            string[] dirs = Directory.Exists(Path.Combine(temp, "다람쥐")) ? Directory.GetDirectories(Path.Combine(temp, "다람쥐")) : [];
+            string? clip = dirs.Select(d => Path.Combine(d, "clip.avi")).FirstOrDefault(File.Exists);
+            string? times = dirs.Select(d => Path.Combine(d, "times.json")).FirstOrDefault(File.Exists);
+            if (clip is null || times is null)
+                failures.Add("다람쥐 녹화 파일(clip.avi, times.json)이 만들어지지 않았습니다.");
+            else
+            {
+                using var capture = new VideoCapture(clip);
+                int frames = (int)capture.Get(VideoCaptureProperties.FrameCount);
+                if (frames < 20)
+                    failures.Add($"다람쥐 녹화 프레임이 모자랍니다: {frames}/20 이상");
+            }
+        }
+        finally
+        {
+            RunData.SwapRoot(old);
+            try { Directory.Delete(temp, true); } catch { }
+        }
     }
 
     private static void CheckPuzzleAutoLimit(List<string> failures)
@@ -2331,26 +2802,27 @@ static class FieldRehearsal
             failures.Add("두 번째 회차 자동 입력이 막혀 있습니다.");
         ledger.NoteAutoTyped("사아자차카타", "테스트");
         ledger.OnFrame(true, 3, time += TimeSpan.FromSeconds(1), "사아자차카타", "실패판독");
-        if (ledger.CanAutoType)
-            failures.Add("세 번째 기회까지 자동 입력합니다.");
-        if (!ledger.HandedToUser)
-            failures.Add("두 번 실패 후 사용자에게 넘기지 않았습니다.");
+        if (!ledger.CanAutoType || ledger.HandedToUser)
+            failures.Add("세 번째 회차 자동 입력이 막혀 있습니다.");
+        ledger.NoteAutoTyped("아자차카타파", "테스트");
+        ledger.OnFrame(true, 4, time += TimeSpan.FromSeconds(1), "아자차카타파", "실패판독");
+        // 멈추지 않는다: 판이 아직 열려 있으면 네 번째 글자도 자동으로 넣는다.
+        if (!ledger.CanAutoType || ledger.HandedToUser)
+            failures.Add("세 번 실패 뒤에도 판이 열려 있는데 자동 입력이 막히거나 사용자에게 넘깁니다.");
         ledger.OnFrame(false, 0, time += TimeSpan.FromSeconds(1), null, null);
-        if (!ledger.TryFinish(false, time + TimeSpan.FromSeconds(1.2), out string handed, out _) || handed != "사용자마무리")
-            failures.Add("두 번 실패 후 직접 닫으면 사용자 마무리여야 합니다: " + handed);
+        if (!ledger.TryFinish(false, time + TimeSpan.FromSeconds(1.2), out string handed, out _) || handed != "입력전종료")
+            failures.Add("마지막 회차에 입력 전 판이 닫히면 입력전종료여야 합니다: " + handed);
 
         var success = new PuzzleLedger();
         success.OnFrame(true, 1, TimeSpan.Zero, null, null);
         success.NoteAutoTyped("사다마사주람", "테스트");
         success.OnFrame(false, 0, TimeSpan.FromSeconds(2), null, null);
-        if (!success.TryFinish(false, TimeSpan.FromSeconds(3.2), out string won, out _) || won != "2회내성공")
-            failures.Add("한 번 입력 후 창이 닫히면 2회 내 성공이어야 합니다: " + won);
+        if (!success.TryFinish(false, TimeSpan.FromSeconds(3.2), out string won, out _) || won != "자동성공")
+            failures.Add("한 번 입력 후 창이 닫히면 자동 성공이어야 합니다: " + won);
 
         var gaveUp = new PuzzleLedger();
         gaveUp.OnFrame(true, 4, TimeSpan.Zero, null, null);
         gaveUp.Handoff("6초 안에 여섯 글자를 확정하지 못함");
-        if (gaveUp.CanAutoType)
-            failures.Add("확정 실패 후에도 자동 입력을 계속합니다.");
         gaveUp.OnFrame(false, 0, TimeSpan.FromSeconds(2), null, null);
         if (!gaveUp.TryFinish(false, TimeSpan.FromSeconds(3.2), out string manual, out _) || manual != "사용자마무리")
             failures.Add("직접 마무리 기록이 아닙니다: " + manual);
@@ -2382,13 +2854,80 @@ static class FieldRehearsal
     {
         var pilot = new FieldPilot(new Random(1));
         FieldCommand open = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.Zero));
-        FieldCommand select = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.FromMilliseconds(250)));
-        if (open.Tap != FieldKey.Secretary || select.Tap != FieldKey.Guknae)
-            failures.Add("벽돌이 떨어지면 국내성 비서 U 다음 M을 눌러야 합니다.");
+        FieldCommand tooSoon = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.FromMilliseconds(250)));
+        FieldCommand select = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.FromMilliseconds(900)));
+        if (open.Tap != FieldKey.Secretary || tooSoon.Tap is not null || select.Tap != FieldKey.Guknae)
+            failures.Add("벽돌이 떨어지면 국내성 비서 U를 누른 뒤 메뉴가 열릴 시간을 두고 M을 눌러야 합니다.");
 
         FieldCommand retry = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.FromSeconds(5)));
-        if (retry.Tap != FieldKey.Secretary)
-            failures.Add("국내성 비서 응답이 없을 때 재시도하지 않았습니다.");
+        if (retry.Tap != FieldKey.Guknae)
+            failures.Add("사용할 물건 목록이 남아 있으면 U를 다시 누르지 않고 M을 다시 눌러야 합니다.");
+    }
+
+    private static void CheckGuknaeSecretaryFallsBackToDoubleClick(List<string> failures)
+    {
+        var pilot = new FieldPilot(new Random(1));
+        (int X, int Y) at = (1628, 434);
+        FieldCommand open = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.Zero, GuknaeSecretaryAt: at));
+        FieldCommand tooSoon = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.FromMilliseconds(250), GuknaeSecretaryAt: at));
+        FieldCommand select = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.FromMilliseconds(900), GuknaeSecretaryAt: at));
+        FieldCommand checking = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.FromMilliseconds(2000), GuknaeSecretaryAt: at));
+        FieldCommand mouse = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.FromMilliseconds(3000), GuknaeSecretaryAt: at));
+        if (open.Tap != FieldKey.Secretary || tooSoon.Tap is not null || select.Tap != FieldKey.Guknae)
+            failures.Add("국내성 비서는 먼저 U 다음 M으로 시도해야 합니다.");
+        if (checking.Tap is not null || checking.Click is not null)
+            failures.Add("M을 누른 직후 2초 안에는 귀환 창이 떴는지 확인만 해야 합니다.");
+        if (mouse.Click is not { X: 1628, Y: 434, DoubleClick: true } || mouse.Tap is not null)
+            failures.Add("단축키 뒤 귀환 창이 없으면 아이템 창의 국내성비서를 더블클릭해야 합니다.");
+
+        FieldCommand waiting = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.FromMilliseconds(3500), GuknaeSecretaryAt: at));
+        FieldCommand again = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.FromMilliseconds(4700), GuknaeSecretaryAt: at));
+        if (waiting.Click is not null || again.Click is not { DoubleClick: true })
+            failures.Add("국내성비서 더블클릭 뒤에는 결과를 확인하고, 안 되면 한 번 더 눌러야 합니다.");
+
+        FieldCommand yes = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, true, false, TimeSpan.FromMilliseconds(4800), ReturnConfirmOpen: true, GuknaeSecretaryAt: at));
+        if (yes.Click is null || yes.Click.DoubleClick)
+            failures.Add("더블클릭으로 귀환 창이 뜨면 예를 눌러야 합니다.");
+    }
+
+    private static void CheckGuknaeSecretaryNameIsFound(List<string> failures)
+    {
+        using var screen = new RepairScreen();
+        string chipPath = Path.Combine(BundledFiles.TemplateDirectory, "secretary-guknae.png");
+        if (!File.Exists(chipPath))
+        {
+            failures.Add("국내성비서 글자 템플릿이 없습니다.");
+            return;
+        }
+
+        using Mat chip = Cv2.ImRead(chipPath, ImreadModes.Color);
+        using var frame = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.All(0));
+        const int originX = 1600;
+        const int originY = 420;
+        using (var roi = new Mat(frame, new Rect(originX, originY, chip.Width, chip.Height)))
+            chip.CopyTo(roi);
+        if (!screen.TryFindGuknaeSecretary(frame, out int x, out int y)
+            || Math.Abs(x - (originX + chip.Width / 2)) > 2
+            || Math.Abs(y - (originY + chip.Height / 2)) > 2)
+        {
+            failures.Add($"국내성비서 글자 중심을 클릭해야 합니다. ({x},{y})");
+        }
+
+        frame.SetTo(Scalar.All(0));
+        using var half = new Mat(chip, new Rect(chip.Width / 2, 0, chip.Width - chip.Width / 2, chip.Height));
+        using (var halfRoi = new Mat(frame, new Rect(originX, originY, half.Width, half.Height)))
+            half.CopyTo(halfRoi);
+        if (screen.TryFindGuknaeSecretary(frame, out _, out _))
+            failures.Add("성비서처럼 일부만 맞아도 국내성비서로 보면 안 됩니다.");
+
+        string shot = Path.Combine(Directory.GetCurrentDirectory(), ".work", "live-capture", "snapshot.png");
+        if (!File.Exists(shot))
+            return;
+        using var live = Cv2.ImRead(shot, ImreadModes.Color);
+        if (live.Empty() || live.Width != 1920 || live.Height != 1080)
+            return;
+        if (!screen.TryFindGuknaeSecretary(live, out int liveX, out int liveY) || liveY < 410 || liveY > 460)
+            failures.Add($"지금 화면의 국내성비서 줄이 아닙니다. ({liveX},{liveY})");
     }
 
     private static void CheckReturnConfirmClicksYesThenEnter(List<string> failures)
@@ -2438,8 +2977,21 @@ static class FieldRehearsal
         pilot.Decide(view with { Map = WallAtlas.Guknae, X = 204, Y = 108, Now = TimeSpan.FromMilliseconds(950) });
 
         FieldCommand firstWalk = pilot.Decide(view with { Map = WallAtlas.Guknae, X = 16, Y = 108, Now = TimeSpan.FromSeconds(1.2) });
-        if (firstWalk.Hold != FieldKey.Right)
-            failures.Add("국내성 서쪽 착지 뒤에는 다리를 건너 오른쪽으로 이동해야 합니다.");
+        if (firstWalk.Hold != FieldKey.Right || firstWalk.Dash)
+            failures.Add("국내성 서쪽 착지 뒤에는 풍신보 없이 다리를 오른쪽으로 건너야 합니다.");
+
+        var offBridge = new FieldPilot(new Random(1));
+        offBridge.Decide(view);
+        offBridge.Decide(view with { Now = TimeSpan.FromMilliseconds(250) });
+        offBridge.Decide(view with { Map = WallAtlas.Guknae, X = 204, Y = 108, Now = TimeSpan.FromMilliseconds(500) });
+        offBridge.Decide(view with { Map = WallAtlas.Guknae, X = 204, Y = 108, Now = TimeSpan.FromMilliseconds(750) });
+        offBridge.Decide(view with { Map = WallAtlas.Guknae, X = 204, Y = 108, Now = TimeSpan.FromMilliseconds(950) });
+        FieldCommand findBridge = offBridge.Decide(view with { Map = WallAtlas.Guknae, X = 22, Y = 112, Now = TimeSpan.FromSeconds(1.2) });
+        if (findBridge.Hold != FieldKey.Up || findBridge.Dash)
+            failures.Add("다리 높이가 아니면 옆으로 걷기 전에 서문 다리 높이로 올라가야 합니다.");
+        FieldCommand crossBridge = offBridge.Decide(view with { Map = WallAtlas.Guknae, X = 22, Y = 108, Now = TimeSpan.FromSeconds(1.5) });
+        if (crossBridge.Hold != FieldKey.Right || crossBridge.Dash)
+            failures.Add("다리 높이에 맞춘 뒤에는 오른쪽으로 다리를 건너야 합니다.");
 
         FieldCommand south = pilot.Decide(view with { Map = WallAtlas.Guknae, X = 40, Y = 108, Now = TimeSpan.FromSeconds(1.5) });
         if (south.Hold != FieldKey.Down)
@@ -3137,8 +3689,8 @@ static class FieldRehearsal
         var neverSeen = new RepairCounter(100);
         neverSeen.ObserveStock(BrickStock.Absent, TimeSpan.Zero);
         neverSeen.ObserveStock(BrickStock.Absent, TimeSpan.FromSeconds(5));
-        if (neverSeen.NeedsBricks)
-            failures.Add("재고가 한 번도 낮음(1~2개)으로 관측되지 않았는데 Absent만으로 보급을 시작했습니다.");
+        if (!neverSeen.NeedsBricks)
+            failures.Add("벽돌 항목이 계속 없는데도 보급을 시작하지 않았습니다.");
 
         var scrolledAway = new RepairCounter(100);
         scrolledAway.ObserveStock(BrickStock.QuantityVisible, TimeSpan.Zero);
@@ -3152,7 +3704,23 @@ static class FieldRehearsal
         trulyDepleted.ObserveStock(BrickStock.Absent, TimeSpan.FromSeconds(1));
         trulyDepleted.ObserveStock(BrickStock.Absent, TimeSpan.FromSeconds(5));
         if (!trulyDepleted.NeedsBricks)
-            failures.Add("벽돌 1개 관측 뒤 Absent가 3초 지속됐는데도 보급을 시작하지 않았습니다.");
+            failures.Add("벽돌 1개 관측 뒤 Absent가 1초 넘게 지속됐는데도 보급을 시작하지 않았습니다.");
+
+        if (!RepairPhrase.MeansNoBricks("벽돌이 하나도 없구만"))
+            failures.Add("벽돌이 없다는 문구를 없음으로 보지 않았습니다.");
+        if (!RepairPhrase.MeansNoBricks("아그런데벽돌이없구나고치려면꼭벽돌이필요한데벽돌을먼저구해와라"))
+            failures.Add("벽돌이 없으니 구해오라는 문구를 없음으로 보지 않았습니다.");
+        if (RepairPhrase.MeansNoBricks("벽돌이 부서졌잖아") || RepairPhrase.MeansNoBricks("벽돌을 사두길 잘했군"))
+            failures.Add("벽돌을 사용한 문구를 없음으로 보면 안 됩니다.");
+        if (RepairPhrase.FromLine("객돌을사누길잘했군.고치짜") != RepairDialog.BrickUsed)
+            failures.Add("벽돌을 사두길 잘했군 문구를 수리 완료로 보지 않았습니다.");
+        if (RepairPhrase.FromLine("만리장성이부서져가고있군") != RepairDialog.Crack)
+            failures.Add("균열 안내 문구를 수리 대화로 보지 않았습니다.");
+        var unknownStock = new RepairCounter(100);
+        unknownStock.ObserveStock(BrickStock.Unknown, TimeSpan.Zero);
+        unknownStock.NoteOutOfBricks(TimeSpan.FromSeconds(1));
+        if (!unknownStock.NeedsBricks)
+            failures.Add("재고를 못 읽어도 벽돌이 없다는 문구면 보급을 시작해야 합니다.");
     }
 
     private static void CheckSmithDoorApproachDisablesDashAndAlignsPrecisely(List<string> failures)
@@ -3188,6 +3756,15 @@ static class FieldRehearsal
         FieldCommand enterAtDoor = pilot.Decide(new FieldView(WallAtlas.Guknae, 59, 121, true, false, t += TimeSpan.FromSeconds(1.1)));
         if (enterAtDoor.Hold != FieldKey.Up || enterAtDoor.Dash)
             failures.Add($"대장간 문(59,121)에서는 풍신보 없이 걸어 들어가야 합니다. actual={enterAtDoor.Hold}/Dash={enterAtDoor.Dash}");
+
+        FieldCommand backToRoad = pilot.Decide(new FieldView(WallAtlas.Guknae, 52, 128, true, false, t += TimeSpan.FromSeconds(2)));
+        if (backToRoad.Tap != FieldKey.Blink)
+            failures.Add($"건물 남쪽(52,128)에서는 골목으로 들어가지 말고 서문으로 귀환해야 합니다. actual={backToRoad.Hold}/{backToRoad.Tap}/Dash={backToRoad.Dash}");
+
+        var indoors = new FieldPilot(new Random(1));
+        FieldCommand leaveShop = indoors.Decide(new FieldView(null, 5, 8, false, false, TimeSpan.Zero, UnknownInterior: true));
+        if (leaveShop.Hold != FieldKey.Down || leaveShop.Dash)
+            failures.Add($"알 수 없는 실내에서는 아래로 나와야 합니다. actual={leaveShop.Hold}/{leaveShop.Tap}/Dash={leaveShop.Dash}");
     }
 
     private static void CheckSmithyBuyStepsDownAndClearsOnRetry(List<string> failures)
