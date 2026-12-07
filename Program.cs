@@ -10,7 +10,7 @@ const int questTarget = 10_000;
 const string defaultRecording = "public/만리장성수리.mp4";
 const string usage =
     "사용법: BonghwangWall.exe [--verify] [--pilot] [--rehearse] [--live] [--snapshot] [--dry-run] [--window 제목 | --screen] [영상.mp4]\n" +
-    "인자 없이 실행하면 실시간 대기 모드로 시작합니다. (F11: 시작/일시정지, END: 종료)";
+    "인자 없이 실행하면 실시간 대기 모드로 시작합니다. (F11: 시작/일시정지, F8: 종료)";
 
 bool noArgs = args.Length == 0;
 bool verify = false;
@@ -60,6 +60,12 @@ for (int i = 0; i < args.Length; i++)
         BundledFiles.Prepare();
         return PuzzleBench.Run(args[++i]); // 기록 영상만 읽는다. 게임에 입력을 보내지 않는다.
     }
+    if (arg == "--puzzle-label" && i + 1 < args.Length)
+    {
+        BundledFiles.Prepare();
+        bool overwrite = i + 2 < args.Length && args[i + 2] == "--overwrite";
+        return PuzzleLabel.Run(args[++i], overwrite); // 기록 영상만 읽는다. 게임에 입력을 보내지 않는다.
+    }
     if (arg == "--puzzle-export" && i + 2 < args.Length)
     {
         BundledFiles.Prepare();
@@ -72,6 +78,8 @@ for (int i = 0; i < args.Length; i++)
         string? labDump = i + 1 < args.Length ? args[++i] : null;
         return PuzzleLab.Run(labRoot, labDump); // 기록 영상만 읽는다. 게임에 입력을 보내지 않는다.
     }
+    if (arg == "--hangul-test")
+        return Dubeolsik.SelfTest();
     if (arg == "--pump-test")
         return SquirrelFramePump.SelfTest();
     if (arg == "--capture-bench")

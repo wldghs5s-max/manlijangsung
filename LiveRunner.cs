@@ -76,7 +76,7 @@ sealed class HotkeyState
 
 sealed class HotkeyWatcher : IDisposable
 {
-    private const int VkEnd = 0x23;
+    private const int VkEnd = 0x77; // F8. END는 게임 스킬 키라서 누르면 프로그램이 꺼져 버렸다.
     private const int VkF11 = 0x7A;
     private readonly Func<int, short> pollKey;
     private readonly CancellationTokenSource stopCts = new();
@@ -174,7 +174,7 @@ sealed class LiveOptions
 
 static class LiveRunner
 {
-    private const int VkEnd = 0x23;
+    private const int VkEnd = 0x77; // F8
     private const int VkF11 = 0x7A;
     private static readonly string[] DefaultWindowKeywords = ["MapleStory Worlds", "신바람", "봉황", "바람"];
 
@@ -278,17 +278,21 @@ static class LiveRunner
         bool puzzleOcrErrorLogged = false;
         int puzzleDeliverAttempt = -1;
         int puzzleDeliverSends = 0;
-        using var puzzleArchive = new PuzzleArchive(RunData.PuzzleRoot);
+        // 보기 모드에서만: 사람이 허풍선 답을 직접 치므로, 판 기록 중에 친 키로 정답을 남긴다.
+        using var puzzleKeys = options.DryRun && OperatingSystem.IsWindows() ? new PuzzleKeyRecorder() : null;
+        using var puzzleArchive = new PuzzleArchive(RunData.PuzzleRoot, puzzleKeys);
 
         log.Write("==================================================");
         log.Write("  봉황 만리장성 자동 진행");
         log.Write($"  모드: {(options.DryRun ? "드라이런(입력 안 함)" : "실제 입력")} | 벽돌 구매 단위: {options.PurchaseQuantity}개");
+        if (puzzleKeys is not null)
+            log.Write("  허풍선 기록 중에만 직접 친 키를 모아 정답으로 남깁니다(keys.json). 그 밖의 키는 기록하지 않습니다.");
         log.Write($"  기록 폴더: {RunData.Root}");
         log.Write($"  로그 파일: {log.LogPath}");
         log.Write("  F11 : 시작 / 일시정지");
         log.Write(OperatingSystem.IsMacOS()
-            ? "  END : 즉시 종료 (맥북은 Fn+오른쪽 화살표)"
-            : "  END : 즉시 종료");
+            ? "  F8  : 즉시 종료 (맥북은 Fn+F8)"
+            : "  F8  : 즉시 종료 (END는 게임 스킬 키라 쓰지 않음)");
         log.Write("  허풍선이 뜨면 알람을 울립니다. 회차마다 여섯 글자가 안정되면 바로, 15초까지 안 안정되면 그때의 답을 넣습니다. 멈추지 않고 결과가 날 때까지 계속 넣습니다.");
         log.Write("  다람쥐 야바위가 나오면 도토리 다람쥐를 따라가다가 멈추면 클릭합니다.");
         log.Write("  로그와 허풍선 영상은 exe 옆 봉황기록 폴더에 쌓입니다. 폴더를 통째로 보내면 됩니다.");
@@ -555,7 +559,7 @@ static class LiveRunner
 
                 if (ev == HotkeyEvent.Exit)
                 {
-                    log.Write("[종료] END 키가 눌려 프로그램을 종료합니다.");
+                    log.Write("[종료] F8 키가 눌려 프로그램을 종료합니다.");
                     break;
                 }
 
@@ -675,7 +679,7 @@ static class LiveRunner
                         log.Write($"[초점 확인] 게임 창 앞: {(WinBridge.IsFront(targetWindow) ? "예" : "아니오")} | 게임 화면을 다른 창이 덮으면 그 창이 찍히니 콘솔은 다른 모니터에 두세요.");
                     string titleText = targetWindow == 0 ? "주 모니터 전체 화면" : GetWindowTitle(targetWindow);
                     string rectNote = targetWindow == 0 ? "" : $" | HWND=0x{targetWindow:X} {DescribeClientRect(targetWindow)}";
-                    log.Write($"[실행 시작] 대상: {titleText}{rectNote} (일시정지: F11 / 종료: END)");
+                    log.Write($"[실행 시작] 대상: {titleText}{rectNote} (일시정지: F11 / 종료: F8)");
                 }
                 else if (ev == HotkeyEvent.Paused)
                 {
@@ -686,7 +690,7 @@ static class LiveRunner
                     systemConfirmSince = TimeSpan.MinValue;
                     overlayPopupSince = TimeSpan.MinValue;
                     hudLostSince = TimeSpan.MinValue;
-                    log.Write("[일시정지] F11: 재개 | END: 종료");
+                    log.Write("[일시정지] F11: 재개 | F8: 종료");
                 }
 
                 if (ev is HotkeyEvent.Started or HotkeyEvent.Paused)

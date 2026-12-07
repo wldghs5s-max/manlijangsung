@@ -3489,7 +3489,7 @@ static class FieldRehearsal
         if (hotkeys.TriggerF11() != HotkeyEvent.Paused || hotkeys.Running)
             failures.Add("HotkeyWatcher TriggerF11로 일시정지 상태로 전환되지 않았습니다.");
         if (hotkeys.Update(false, true) != HotkeyEvent.Exit || !hotkeys.ExitRequested || hotkeys.Running)
-            failures.Add("END 키를 누르면 즉시 종료 상태로 전환되어야 합니다.");
+            failures.Add("F8 키를 누르면 즉시 종료 상태로 전환되어야 합니다.");
         if (hotkeys.TriggerExit() != HotkeyEvent.Exit || !hotkeys.ExitRequested || hotkeys.Running)
             failures.Add("HotkeyWatcher TriggerExit가 종료 이벤트를 반환하지 않았습니다.");
     }

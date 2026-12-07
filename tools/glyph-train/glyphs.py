@@ -24,13 +24,18 @@ WIN_W = 64          # 원본 픽셀 기준 창 폭
 IN_H, IN_W = 96, 64  # 모델 입력
 
 FONT_DIR = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+# (파일, ttc 번호, 가변 글꼴 굵기 이름, 뽑힐 비중). fontmatch.py로 재 보니 실제 글자는 본고딕(Noto Sans KR)
+# Black/Bold와 가장 닮았다(평균 IoU 0.44/0.42, 맑은고딕 Bold 0.40, 굴림 0.26). 그래서 본고딕을 주로 쓴다.
 FONTS = [
-    (FONT_DIR / "malgunbd.ttf", 0),
-    (FONT_DIR / "malgun.ttf", 0),
-    (FONT_DIR / "gulim.ttc", 0),   # 굴림
-    (FONT_DIR / "gulim.ttc", 2),   # 돋움
-    (FONT_DIR / "HANDotumB.ttf", 0),
-    (FONT_DIR / "HanSantteutDotum-Bold.ttf", 0),
+    (FONT_DIR / "NotoSansKR-VF.ttf", 0, b"Black", 3.0),
+    (FONT_DIR / "NotoSansKR-VF.ttf", 0, b"ExtraBold", 2.0),
+    (FONT_DIR / "NotoSansKR-VF.ttf", 0, b"Bold", 2.0),
+    (FONT_DIR / "malgunbd.ttf", 0, None, 1.0),
+    (FONT_DIR / "HanSantteutDotum-Bold.ttf", 0, None, 0.7),
+    (FONT_DIR / "HANDotumB.ttf", 0, None, 0.5),
+    (FONT_DIR / "malgun.ttf", 0, None, 0.3),
+    (FONT_DIR / "gulim.ttc", 0, None, 0.2),   # 굴림
+    (FONT_DIR / "gulim.ttc", 2, None, 0.2),   # 돋움
 ]
 
 
@@ -99,15 +104,23 @@ class GlyphCache:
     def __init__(self, classes: list[str], size: int = 72):
         self.size = size
         self.fonts = []
-        for path, index in FONTS:
+        self.weights = []
+        for path, index, variation, weight in FONTS:
             if path.exists():
                 try:
-                    self.fonts.append(ImageFont.truetype(str(path), size, index=index))
-                except OSError:
+                    font = ImageFont.truetype(str(path), size, index=index)
+                    if variation:
+                        font.set_variation_by_name(variation)
+                    self.fonts.append(font)
+                    self.weights.append(weight)
+                except (OSError, ValueError):
                     pass
         if not self.fonts:
             raise RuntimeError("한글 글꼴을 찾지 못했습니다")
         self.cache: dict[tuple[int, str], np.ndarray] = {}
+
+    def pick(self, rng: random.Random) -> int:
+        return rng.choices(range(len(self.fonts)), weights=self.weights)[0]
 
     def mask(self, font_index: int, ch: str) -> np.ndarray:
         key = (font_index, ch)
@@ -167,7 +180,7 @@ def transform_glyph(mask: np.ndarray, rng: random.Random) -> np.ndarray:
     out_h = int(math.ceil(mx[1] - mn[1])) + 2
     affine = np.hstack([m, (-mn + 1).reshape(2, 1)])
     warped = cv2.warpAffine(mask, affine, (out_w, out_h), flags=cv2.INTER_LINEAR, borderValue=0)
-    if rng.random() < 0.55:
+    if rng.random() < 0.3:  # 본고딕 Black이 이미 굵어서 덜 부풀린다
         k = 2 if rng.random() < 0.75 else 3
         warped = cv2.dilate(warped, np.ones((k, k), np.uint8))
     return warped
@@ -254,19 +267,19 @@ def synth_strip(cache: GlyphCache, classes: list[str], background: np.ndarray, r
     for _ in range(rng.choice([0, 0, 1, 1, 2])):
         slot = rng.randrange(6)
         cls = rng.randrange(1, len(classes))
-        glyph = transform_glyph(cache.mask(rng.randrange(len(cache.fonts)), classes[cls]), rng)
+        glyph = transform_glyph(cache.mask(cache.pick(rng), classes[cls]), rng)
         paste(img, glyph, slot_center_px(slot) + rng.gauss(0, 8), STRIP_H / 2 + rng.gauss(0, 10),
               rng.choice(FAKE_COLORS), rng.uniform(0.25, 0.6), rng.uniform(0.4, 1.0), nrng)
 
     labels = []
-    font_index = rng.randrange(len(cache.fonts))
+    font_index = cache.pick(rng)
     for slot in range(6):
         if rng.random() < 0.10:
             labels.append(0)
             continue
         cls = rng.randrange(1, len(classes))
         labels.append(cls)
-        f = font_index if rng.random() < 0.85 else rng.randrange(len(cache.fonts))
+        f = font_index if rng.random() < 0.85 else cache.pick(rng)
         glyph = transform_glyph(cache.mask(f, classes[cls]), rng)
         cx = slot_center_px(slot) + rng.gauss(0, 3)
         cy = STRIP_H / 2 + rng.gauss(0, 7)

@@ -90,18 +90,20 @@ static class PuzzleBench
         JsonElement rootEl = doc.RootElement;
         if (rootEl.TryGetProperty("프레임시각", out JsonElement timeEl) && timeEl.ValueKind == JsonValueKind.Array)
             times = timeEl.EnumerateArray().Select(e => e.GetDouble()).ToArray();
-        if (!rootEl.TryGetProperty("회차", out JsonElement rounds) || rounds.ValueKind != JsonValueKind.Array)
-            return false;
-        foreach (JsonElement round in rounds.EnumerateArray())
+        if (rootEl.TryGetProperty("회차", out JsonElement rounds) && rounds.ValueKind == JsonValueKind.Array)
         {
-            if (round.TryGetProperty("결과", out JsonElement r) && r.GetString() == "성공"
-                && round.TryGetProperty("입력", out JsonElement input) && input.GetString() is { Length: 6 } answer)
+            foreach (JsonElement round in rounds.EnumerateArray())
             {
-                truth = answer.Normalize(System.Text.NormalizationForm.FormC);
-                return true;
+                if (round.TryGetProperty("결과", out JsonElement r) && r.GetString() == "성공"
+                    && round.TryGetProperty("입력", out JsonElement input) && input.GetString() is { Length: 6 } answer)
+                {
+                    truth = answer.Normalize(System.Text.NormalizationForm.FormC);
+                    return true;
+                }
             }
         }
-        return false;
+        // 사람이 직접 푼 판: --puzzle-label 이 입력창에서 읽어 둔 정답
+        return PuzzleLabel.TryStored(Path.GetDirectoryName(eventPath)!, out truth);
     }
 
     private sealed record Result(string? Live, string? Final, string? Commit, TimeSpan CommitAt, int Attempts, double Seconds);
