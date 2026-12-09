@@ -598,10 +598,12 @@ sealed class CharacterPuzzleReader : IDisposable
     private Task<(List<string>? Reads, Exception? Error)>? pendingRead;
     private int pendingAttempt;
     private int backgroundInkAt;
-    // 뒤 판독은 잉크 6프레임(약 1.2초)부터 건다(12/9 20:09 판: 10프레임부터 걸었더니 2회차 2.5초 마감까지 결과가 안 와
-    // 맞게 읽은 '탄삭현파백도'를 0.3초 차이로 못 쓰고 '가'로 채운 답을 넣었다). 시험용으로 BONGHWANG_BG_START로 바꿀 수 있다.
+    // 뒤 판독은 잉크 10프레임(약 2초)부터 건다. 12/9 녹화 15개 23회차를 실전 속도(0.2초 간격)로 다시 돌려 비교했다:
+    // 6프레임부터는 이른 판독이 흐려 표를 흐려서 회차 시작 4초 뒤 답이 16/23, 2.5초 뒤 15/23이었고,
+    // 10프레임부터는 18/23, 16/23이었다(20:09 판 2회차 '탄삭현파백도'도 2.5초 안에 맞게 읽음).
+    // 시험용으로 BONGHWANG_BG_START로 바꿀 수 있다.
     private static readonly int BackgroundCompositeStart =
-        int.TryParse(Environment.GetEnvironmentVariable("BONGHWANG_BG_START"), out int bgStart) && bgStart is >= 3 and <= 20 ? bgStart : 6;
+        int.TryParse(Environment.GetEnvironmentVariable("BONGHWANG_BG_START"), out int bgStart) && bgStart is >= 3 and <= 20 ? bgStart : CompositeStart;
 
     // 실행을 시작할 때 뒤 판독 세션을 미리 띄워 둔다(첫 판독은 보조 프로그램 시작·글자 인식 준비로 1초 넘게 더 걸렸다).
     public void WarmUp()
