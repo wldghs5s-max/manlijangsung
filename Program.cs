@@ -112,6 +112,11 @@ for (int i = 0; i < args.Length; i++)
             Console.WriteLine($"{c.Seconds:0.000}초 클릭 ({c.X},{c.Y}) {c.Detail}");
         return 0;
     }
+    if (arg == "--frame-cost" && i + 1 < args.Length)
+    {
+        BundledFiles.Prepare();
+        return FrameCost.Run(args[++i]); // 녹화 영상만 읽는다. 게임에 입력을 보내지 않는다.
+    }
     if (arg == "--hangul-test")
         return Dubeolsik.SelfTest();
     if (arg == "--pump-test")

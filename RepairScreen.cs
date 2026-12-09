@@ -161,14 +161,25 @@ sealed class RepairScreen : IDisposable
         return Similarity(crop, panel) >= 0.86;
     }
 
-    public RepairDialog ReadDialog(Mat frame)
+    // readText=false: 두루마리 글귀 OCR(한 번에 200ms 안팎)을 건너뛰고 수리 창 그림만 본다.
+    // 다람쥐 판은 모래색 판이 두루마리처럼 보여 매번 OCR을 돌렸고, 12월 9일 20:50 판은 전체 판독이 0.25초(최대 1.5초) 걸려
+    // 빠른 판독이 한 번도 못 돌고 0.5초마다 한 장만 봤다. 다람쥐 판이 열려 있는 동안은 끈다.
+    public RepairDialog ReadDialog(Mat frame, bool readText = true)
     {
         if (frame.Width != 1920 || frame.Height != 1080)
             throw new InvalidDataException("이 분석기는 제공 영상과 같은 1920×1080 화면 배치를 사용합니다.");
 
         ReadArea(frame, PanelArea);
         if (Similarity(crop, panel) < 0.86)
-            return MatchParchmentPhrase(frame);
+            return readText ? MatchParchmentPhrase(frame) : RepairDialog.None;
+        if (!readText)
+        {
+            ReadArea(frame, DialogArea);
+            Cv2.Threshold(crop, crop, TextThreshold, 255, ThresholdTypes.BinaryInv);
+            if (Similarity(crop, crack) >= DialogThreshold)
+                return RepairDialog.Crack;
+            return brickUsed.Any(t => Similarity(crop, t) >= DialogThreshold) ? RepairDialog.BrickUsed : RepairDialog.None;
+        }
 
         // 없음 문구는 균열 안내와 글자 모양이 겹친다. 세 줄을 먼저 읽고 없음을 우선한다.
         RepairDialog phrase = MatchParchmentPhrase(frame);
