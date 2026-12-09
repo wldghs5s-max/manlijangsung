@@ -18,6 +18,7 @@
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.32.0" />
     <PackageReference Include="OpenCvSharp5" Version="5.1.0.20261115" />
     <PackageReference Include="OpenCvSharp5.runtime.win" Version="5.1.0.20261115" />
     <PackageReference Include="OpenCvSharp5.runtime.osx.arm64" Version="5.1.0.20261115" Condition="'$(RuntimeIdentifier)' != 'win-x64' AND !$([MSBuild]::IsOSPlatform('Windows'))" />
@@ -26,4 +27,19 @@
     </EmbeddedResource>
     <None Update="Templates/**/*.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
   </ItemGroup>
+  <!-- 허풍선 글자 판별기(tools/glyph-train 학습 결과, 용량이 커서 git 밖 .work/glyph-model에 둔다)를 배포용 exe에 넣는다.
+       개발 빌드는 실행 중 .work/glyph-model을 직접 읽는다. -->
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-x64' AND Exists('.work/glyph-model/glyph.onnx')">
+    <EmbeddedResource Include=".work/glyph-model/glyph.onnx" LogicalName="models/glyph.onnx" />
+    <EmbeddedResource Include=".work/glyph-model/classes.txt" LogicalName="models/classes.txt" />
+  </ItemGroup>
+  <!-- onnxruntime.dll은 VC++ 런타임(msvcp140·vcruntime140)이 필요하다. 개발 도구가 없는 PC에서도 돌도록 exe 안에 같이 넣는다(앱 로컬 배포 허용 파일). -->
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-x64' AND Exists('$(WINDIR)\System32\vcruntime140_1.dll')">
+    <None Include="$(WINDIR)\System32\msvcp140.dll;$(WINDIR)\System32\msvcp140_1.dll;$(WINDIR)\System32\vcruntime140.dll;$(WINDIR)\System32\vcruntime140_1.dll"
+          CopyToPublishDirectory="PreserveNewest" CopyToOutputDirectory="Never" Link="%(Filename)%(Extension)" />
+  </ItemGroup>
+  <!-- onnxruntime 패키지가 함께 내려주는 .lib(링크용) 파일은 실행에 필요 없다. -->
+  <Target Name="DropImportLibraries" AfterTargets="Publish" Condition="'$(RuntimeIdentifier)' == 'win-x64'">
+    <Delete Files="$([System.IO.Directory]::GetFiles('$(PublishDir)', '*.lib'))" />
+  </Target>
 </Project>

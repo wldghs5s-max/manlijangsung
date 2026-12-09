@@ -2067,16 +2067,6 @@ sealed class FieldPilot
 
 sealed class FieldInput : IDisposable
 {
-    private const uint InputMouse = 0;
-    private const uint InputKeyboard = 1;
-    private const uint KeyEventFExtendedKey = 0x0001;
-    private const uint KeyEventFKeyUp = 0x0002;
-    private const uint MouseEventFMove = 0x0001;
-    private const uint MouseEventFLeftDown = 0x0002;
-    private const uint MouseEventFLeftUp = 0x0004;
-    private const uint MouseEventFVirtualDesk = 0x4000;
-    private const uint MouseEventFAbsolute = 0x8000;
-
     private readonly nint targetWindow;
     private readonly bool dryRun;
     private long lastHoldRefreshMs;
@@ -2094,7 +2084,7 @@ sealed class FieldInput : IDisposable
     private bool TargetFocused =>
         targetWindow == 0 || (OperatingSystem.IsMacOS()
             ? MacBridge.IsFront(targetWindow)
-            : GetForegroundWindow() == targetWindow);
+            : WinBridge.IsFront(targetWindow));
 
     public void Apply(FieldCommand command)
     {
@@ -2273,17 +2263,78 @@ sealed class FieldInput : IDisposable
             return true;
         }
 
-        ClearPuzzleField();
-        EnsureHangulIme();
-        Thread.Sleep(150);
-        foreach (char syllable in answer)
+        return TypePuzzleTextWindows(answer, recover, wholeWord, out imeNote);
+    }
+
+    // Windows \uC785\uB825 \uC21C\uC11C(\uB9E5\uACFC \uAC19\uC740 \uB2E8\uACC4, \uC218\uB2E8\uB9CC Windows \uAC83):
+    // - recover 0: \uBD99\uC5EC\uB123\uAE30. \uD074\uB9BD\uBCF4\uB4DC\uC5D0 \uB2F5\uC744 \uB123\uACE0 Ctrl+V. \uD55C/\uC601 \uC0C1\uD0DC\uC640 \uC0C1\uAD00\uC5C6\uB2E4.
+    // - recover 1: \uC785\uB825\uAE30\uB97C \uD55C\uAE00\uB85C \uBC14\uAFBC \uB4A4(WM_IME_CONTROL) \uB450\uBC8C\uC2DD \uC790\uBAA8 \uD0A4\uB97C \uCE5C\uB2E4. \uAE00\uC790\uB9C8\uB2E4 \u2192\uB85C \uD655\uC815(wholeWord\uBA74 \uB05D\uC5D0 \uD55C \uBC88).
+    // - recover 2: \uC720\uB2C8\uCF54\uB4DC \uC785\uB825(VK_PACKET)\uC73C\uB85C \uC644\uC131 \uAE00\uC790\uB97C \uBC14\uB85C \uBCF4\uB0B8\uB2E4. \uC785\uB825\uAE30\uB97C \uAC70\uCE58\uC9C0 \uC54A\uB294\uB2E4.
+    // \uC608\uC804 Windows \uCF54\uB4DC\uB294 ImmGetContext\uB85C \uAC8C\uC784 \uCC3D \uC785\uB825\uAE30\uB97C \uBC14\uAFB8\uB824 \uD588\uB294\uB370, \uB2E4\uB978 \uD504\uB85C\uC138\uC2A4 \uCC3D\uC5D0\uB294 \uB4E3\uC9C0 \uC54A\uC544 \uC601\uBB38\uC73C\uB85C \uB4E4\uC5B4\uAC08 \uC218 \uC788\uC5C8\uB2E4.
+    private bool TypePuzzleTextWindows(string answer, int recover, bool wholeWord, out string imeNote)
+    {
+        imeNote = "";
+        ReleaseAll();
+        WinBridge.ReleaseModifiers();
+        string hangulOnly = new(answer.Where(c => c is >= '\uAC00' and <= '\uD7A3').ToArray());
+        if (hangulOnly.Length == 0)
+            return false;
+        if (!ClearPuzzleField())
         {
-            if (syllable is < '\uAC00' or > '\uD7A3')
-                continue;
-            TypeDubeolsik(HangulKeyboard.ToDubeolsik(syllable.ToString()));
+            imeNote = $"\uC785\uB825\uCE78\uC744 \uB204\uB974\uC9C0 \uBABB\uD568({LastClickNote})";
+            return false;
+        }
+        if (!TargetFocused)
+        {
+            imeNote = "\uCE58\uAE30 \uC9C1\uC804 \uAC8C\uC784 \uCC3D\uC774 \uC55E\uC5D0 \uC5C6\uC74C";
+            return false;
+        }
+
+        if (recover == 0)
+        {
+            if (WinBridge.PasteText(hangulOnly))
+            {
+                Thread.Sleep(200);
+                imeNote = "\uBD99\uC5EC\uB123\uAE30(Ctrl+V, \uC785\uB825\uAE30 \uC548 \uAC70\uCE68)";
+                return true;
+            }
+            imeNote = "\uBD99\uC5EC\uB123\uAE30 \uC2E4\uD328(\uD074\uB9BD\uBCF4\uB4DC), \uB450\uBC8C\uC2DD\uC73C\uB85C \uCE68 | ";
+        }
+
+        if (recover >= 2)
+        {
+            WinBridge.TypeUnicode(hangulOnly);
+            Thread.Sleep(160);
+            imeNote += "\uC720\uB2C8\uCF54\uB4DC \uC785\uB825(\uC785\uB825\uAE30 \uC548 \uAC70\uCE68)";
+            return true;
+        }
+
+        bool hangul = WinBridge.TrySetHangul(targetWindow, true, out string mode);
+        Thread.Sleep(80);
+        imeNote += $"\uC785\uB825\uAE30 {mode}";
+        if (!hangul)
+        {
+            // \uD55C\uAE00\uB85C \uBC14\uAFB8\uC9C0 \uBABB\uD588\uC73C\uBA74 \uC790\uBAA8 \uD0A4\uAC00 \uC601\uBB38\uC73C\uB85C \uB4E4\uC5B4\uAC00 \uAC8C\uC784 \uB2E8\uCD95\uD0A4\uB85C \uC0CC\uB2E4. \uC720\uB2C8\uCF54\uB4DC \uC785\uB825\uC73C\uB85C \uB300\uC2E0 \uB123\uB294\uB2E4.
+            WinBridge.TypeUnicode(hangulOnly);
+            Thread.Sleep(160);
+            imeNote += " | \uD55C\uAE00 \uC804\uD658 \uC2E4\uD328, \uC720\uB2C8\uCF54\uB4DC \uC785\uB825";
+            return true;
+        }
+        if (wholeWord)
+        {
+            TypeDubeolsik(HangulKeyboard.ToDubeolsik(hangulOnly));
             Thread.Sleep(80);
             CompleteHangulComposition();
-            Thread.Sleep(80);
+            Thread.Sleep(200);
+            imeNote += " | \uC774\uC5B4\uCE58\uAE30";
+            return true;
+        }
+        foreach (char syllable in hangulOnly)
+        {
+            TypeDubeolsik(HangulKeyboard.ToDubeolsik(syllable.ToString()));
+            Thread.Sleep(60);
+            CompleteHangulComposition();
+            Thread.Sleep(60);
         }
         Thread.Sleep(160);
         return true;
@@ -2305,8 +2356,8 @@ sealed class FieldInput : IDisposable
             }
             return;
         }
-        SetForegroundWindow(targetWindow);
-        Thread.Sleep(200);
+        WinBridge.BringToFront(targetWindow);
+        Thread.Sleep(120);
     }
 
     // OK가 먹지 않을 때 입력칸에서 Enter로 제출해 본다.
@@ -2334,6 +2385,8 @@ sealed class FieldInput : IDisposable
     {
         if (OperatingSystem.IsMacOS())
             MacBridge.UseEnglish();
+        else if (OperatingSystem.IsWindows() && SendEnabled && targetWindow != 0)
+            WinBridge.TrySetHangul(targetWindow, false, out _);
     }
 
     // 직전 화면에서 입력칸이 비어 있었으면 실행기가 true로 둔다. 다음 한 번의 비우기에서만 쓰고 지운다.
@@ -2391,72 +2444,15 @@ sealed class FieldInput : IDisposable
             return true;
         }
 
-        int x = click.X;
-        int y = click.Y;
-        if (targetWindow != 0 && GetClientRect(targetWindow, out NativeRect rect))
+        // 1920 좌표를 게임 화면 비율로 바꿔 누른다. 그 자리를 다른 창(콘솔 등)이 덮고 있으면 누르지 않는다(맥과 같은 규칙).
+        if (!WinBridge.Click(targetWindow, click.X, click.Y, click.DoubleClick, out string blocked))
         {
-            int width = rect.Right - rect.Left;
-            int height = rect.Bottom - rect.Top;
-            if (width > 0 && height > 0)
-            {
-                x = (int)Math.Round(click.X * (width / 1920.0));
-                y = (int)Math.Round(click.Y * (height / 1080.0));
-            }
+            LastClickNote = blocked;
+            return false;
         }
-        var point = new NativePoint(x, y);
-        if (targetWindow != 0)
-            ClientToScreen(targetWindow, ref point);
-        SendMouseClick(point.X, point.Y);
-        if (click.DoubleClick)
-        {
-            Thread.Sleep(60);
-            SendMouseClick(point.X, point.Y);
-        }
+        LastClickNote = "";
         return true;
     }
-
-    private static void SendMouseClick(int screenX, int screenY)
-    {
-        var inputs = new List<Input>();
-        if (GetCursorPos(out NativePoint current))
-        {
-            int dx = screenX - current.X;
-            int dy = screenY - current.Y;
-            while (dx != 0 || dy != 0)
-            {
-                int stepX = Math.Clamp(dx, -60, 60);
-                int stepY = Math.Clamp(dy, -60, 60);
-                inputs.Add(Mouse(stepX, stepY, MouseEventFMove));
-                dx -= stepX;
-                dy -= stepY;
-            }
-        }
-
-        int originX = GetSystemMetrics(76);
-        int originY = GetSystemMetrics(77);
-        int width = Math.Max(1, GetSystemMetrics(78) - 1);
-        int height = Math.Max(1, GetSystemMetrics(79) - 1);
-        int absoluteX = (int)Math.Round((screenX - originX) * 65535.0 / width);
-        int absoluteY = (int)Math.Round((screenY - originY) * 65535.0 / height);
-        inputs.Add(Mouse(absoluteX, absoluteY, MouseEventFMove | MouseEventFAbsolute | MouseEventFVirtualDesk));
-        inputs.Add(Mouse(0, 0, MouseEventFLeftDown));
-        inputs.Add(Mouse(0, 0, MouseEventFLeftUp));
-        SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<Input>());
-    }
-
-    private static Input Mouse(int x, int y, uint flags) => new()
-    {
-        Type = InputMouse,
-        Data = new InputUnion
-        {
-            Mouse = new MouseInput
-            {
-                X = x,
-                Y = y,
-                Flags = flags
-            }
-        }
-    };
 
     private static readonly ClickTarget PuzzleFieldClick = new(860, 932);
     private static readonly ClickTarget PuzzleOkClick = new(644, 987);
@@ -2489,7 +2485,16 @@ sealed class FieldInput : IDisposable
             return;
         }
 
-        SetForegroundWindow(targetWindow);
+        // Windows도 같은 까닭으로 U 직전에 지도 이름을 눌러 글쇠를 필드로 되돌리고, 입력기를 영문으로 둔다.
+        // 입력기가 한글이면 U·M·C가 ㅕ·ㅡ·ㅊ으로 바뀌어 비서 단축키가 먹지 않는다.
+        WinBridge.BringToFront(targetWindow);
+        if (focusClick)
+        {
+            PerformClick(SecretaryFocusClick);
+            Thread.Sleep(60);
+        }
+        WinBridge.TrySetHangul(targetWindow, false, out _);
+        Thread.Sleep(60);
     }
 
     private static void Tap(FieldKey key)
@@ -2548,52 +2553,18 @@ sealed class FieldInput : IDisposable
         }
     }
 
-    private void EnsureHangulIme()
-    {
-        if (OperatingSystem.IsMacOS())
-        {
-            MacBridge.TryUseHangul(out _);
-            return;
-        }
-        if (targetWindow == 0)
-            return;
-        nint context = ImmGetContext(targetWindow);
-        if (context == 0)
-            return;
-        try
-        {
-            if (!ImmGetConversionStatus(context, out int conversion, out int sentence))
-                return;
-            const int hangul = 0x1;
-            if ((conversion & hangul) == 0)
-                ImmSetConversionStatus(context, conversion | hangul, sentence);
-        }
-        finally
-        {
-            ImmReleaseContext(targetWindow, context);
-        }
-    }
-
-    private void CompleteHangulComposition()
+    // 조합 중인 한글을 →로 확정한다(맥 mac_commit_hangul과 같다). 칸 끝에서 →는 커서를 옮기지 않는다.
+    // 예전 Windows 코드의 ImmNotifyIME는 다른 프로세스 창 입력기에는 듣지 않았다.
+    private static void CompleteHangulComposition()
     {
         if (OperatingSystem.IsMacOS())
         {
             MacBridge.CommitHangul();
             return;
         }
-        if (targetWindow == 0)
-            return;
-        nint context = ImmGetContext(targetWindow);
-        if (context == 0)
-            return;
-        try
-        {
-            ImmNotifyIME(context, 0x0015, 0x0001, 0);
-        }
-        finally
-        {
-            ImmReleaseContext(targetWindow, context);
-        }
+        WinBridge.SendKey(0x27, keyUp: false, extended: true);
+        Thread.Sleep(60);
+        WinBridge.SendKey(0x27, keyUp: true, extended: true);
     }
 
     private static void SendKey(FieldKey key, bool keyUp)
@@ -2606,22 +2577,7 @@ sealed class FieldInput : IDisposable
             MacBridge.SendWindowsKey(vk, keyUp);
             return;
         }
-
-        uint flags = (keyUp ? KeyEventFKeyUp : 0u) | (IsExtendedKey(key) ? KeyEventFExtendedKey : 0u);
-        var input = new Input
-        {
-            Type = InputKeyboard,
-            Data = new InputUnion
-            {
-                Keyboard = new KeyboardInput
-                {
-                    VirtualKey = vk,
-                    ScanCode = (ushort)MapVirtualKeyW(vk, 0),
-                    Flags = flags
-                }
-            }
-        };
-        SendInput(1, [input], Marshal.SizeOf<Input>());
+        WinBridge.SendKey(vk, keyUp, IsExtendedKey(key));
     }
 
     private static void SendVirtualKey(ushort vk, bool keyUp)
@@ -2631,24 +2587,8 @@ sealed class FieldInput : IDisposable
             MacBridge.SendWindowsKey(vk, keyUp);
             return;
         }
-
-        uint flags = keyUp ? KeyEventFKeyUp : 0u;
-        var input = new Input
-        {
-            Type = InputKeyboard,
-            Data = new InputUnion
-            {
-                Keyboard = new KeyboardInput
-                {
-                    VirtualKey = vk,
-                    ScanCode = (ushort)MapVirtualKeyW(vk, 0),
-                    Flags = flags
-                }
-            }
-        };
-        SendInput(1, [input], Marshal.SizeOf<Input>());
+        WinBridge.SendKey(vk, keyUp);
     }
-
 
     private static bool IsExtendedKey(FieldKey key) =>
         key is FieldKey.Up or FieldKey.Down or FieldKey.Left or FieldKey.Right;
@@ -2679,105 +2619,6 @@ sealed class FieldInput : IDisposable
         FieldKey.Digit9 => 0x39,
         _ => 0
     };
-
-    [DllImport("user32.dll")]
-    private static extern nint GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(nint window);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetClientRect(nint hWnd, out NativeRect rect);
-
-    [DllImport("user32.dll")]
-    private static extern bool ClientToScreen(nint hWnd, ref NativePoint point);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetCursorPos(out NativePoint point);
-
-    [DllImport("user32.dll")]
-    private static extern int GetSystemMetrics(int index);
-
-    [DllImport("user32.dll")]
-    private static extern uint MapVirtualKeyW(uint code, uint mapType);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint SendInput(uint inputs, Input[] data, int size);
-
-    [DllImport("imm32.dll")]
-    private static extern nint ImmGetContext(nint hWnd);
-
-    [DllImport("imm32.dll")]
-    private static extern bool ImmReleaseContext(nint hWnd, nint context);
-
-    [DllImport("imm32.dll")]
-    private static extern bool ImmGetConversionStatus(nint context, out int conversion, out int sentence);
-
-    [DllImport("imm32.dll")]
-    private static extern bool ImmSetConversionStatus(nint context, int conversion, int sentence);
-
-    [DllImport("imm32.dll")]
-    private static extern bool ImmNotifyIME(nint context, uint action, uint index, uint value);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct NativePoint(int x, int y)
-    {
-        public int X = x;
-        public int Y = y;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct NativeRect
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Input
-    {
-        public uint Type;
-        public InputUnion Data;
-    }
-
-    [StructLayout(LayoutKind.Explicit)]
-    private struct InputUnion
-    {
-        [FieldOffset(0)] public MouseInput Mouse;
-        [FieldOffset(0)] public KeyboardInput Keyboard;
-        [FieldOffset(0)] public HardwareInput Hardware;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MouseInput
-    {
-        public int X;
-        public int Y;
-        public uint MouseData;
-        public uint Flags;
-        public uint Time;
-        public nuint ExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct KeyboardInput
-    {
-        public ushort VirtualKey;
-        public ushort ScanCode;
-        public uint Flags;
-        public uint Time;
-        public nuint ExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct HardwareInput
-    {
-        public uint Msg;
-        public ushort ParamL;
-        public ushort ParamH;
-    }
 }
 
 static class FieldRehearsal
@@ -3892,7 +3733,7 @@ static class FieldRehearsal
         if (hotkeys.TriggerF11() != HotkeyEvent.Paused || hotkeys.Running)
             failures.Add("HotkeyWatcher TriggerF11로 일시정지 상태로 전환되지 않았습니다.");
         if (hotkeys.Update(false, true) != HotkeyEvent.Exit || !hotkeys.ExitRequested || hotkeys.Running)
-            failures.Add("END 키를 누르면 즉시 종료 상태로 전환되어야 합니다.");
+            failures.Add("F8 키를 누르면 즉시 종료 상태로 전환되어야 합니다.");
         if (hotkeys.TriggerExit() != HotkeyEvent.Exit || !hotkeys.ExitRequested || hotkeys.Running)
             failures.Add("HotkeyWatcher TriggerExit가 종료 이벤트를 반환하지 않았습니다.");
     }

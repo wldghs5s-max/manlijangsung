@@ -190,7 +190,14 @@ sealed class PuzzleArchive : IDisposable
     private bool saved;
     private int seenReadings;
 
-    public PuzzleArchive(string root) => this.root = root;
+    private readonly PuzzleKeyRecorder? keys;
+
+    // keys: 보기 모드에서만 넘긴다. 판 기록 중에 사람이 친 키를 모아 keys.json 으로 남긴다(정답 붙이기용).
+    public PuzzleArchive(string root, PuzzleKeyRecorder? keys = null)
+    {
+        this.root = root;
+        this.keys = keys;
+    }
 
     public bool Capturing => ledger.Active;
     public bool CanAutoType => ledger.CanAutoType;
@@ -257,6 +264,7 @@ sealed class PuzzleArchive : IDisposable
         tempVideo = Path.Combine(Path.GetTempPath(), "BonghwangWall", eventId + ".avi");
         Directory.CreateDirectory(Path.GetDirectoryName(tempVideo)!);
         ReleaseWriter();
+        keys?.Begin();
         writer = new VideoWriter(tempVideo, VideoWriter.FourCC('M', 'J', 'P', 'G'), 8, new Size(1920, 1080), true);
         if (!writer.IsOpened())
             ReleaseWriter();
@@ -305,6 +313,13 @@ sealed class PuzzleArchive : IDisposable
             ledger.Attempts.ToArray(),
             ledger.Reasons.ToArray());
         File.WriteAllText(Path.Combine(eventDir, "event.json"), JsonSerializer.Serialize(record, JsonOptions));
+        if (keys is not null)
+        {
+            List<PuzzleKeyRecorder.KeyEvent> pressed = keys.End();
+            (List<string> submitted, string pending) = Dubeolsik.Compose(pressed.Select(k => k.Key));
+            var keyRecord = new { 제출 = submitted, 남은입력 = pending, 키 = pressed.Select(k => new { ms = k.Ms, 키 = k.Key }) };
+            File.WriteAllText(Path.Combine(eventDir, "keys.json"), JsonSerializer.Serialize(keyRecord, JsonOptions));
+        }
         Directory.CreateDirectory(root);
         File.AppendAllText(Path.Combine(root, "events.jsonl"), JsonSerializer.Serialize(record, JsonLineOptions) + Environment.NewLine);
         return $"허풍선 기록 {eventId} | {outcome} | {outcomeDetail} | 영상 {(hasVideo ? videoPath : "저장 실패, 프레임 사진으로 남김")}";

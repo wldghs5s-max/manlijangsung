@@ -180,7 +180,7 @@ static class SquirrelStudy
 
     // 실전 녹화 한 판을 다시 본다. clip.avi는 30fps로 적혀 있지만 실제 시각은 times.json의 "시각"이다.
     // step>1 이면 그만큼 솎아 캡처가 더 느렸던 경우를 본다. 클릭이 안 나오면 마지막 프레임에서 마지막 클릭을 받는다(실전과 같이 멈추지 않는다).
-    public static List<ReplayClick> ReplayRecording(string folder, int step)
+    public static List<ReplayClick> ReplayRecording(string folder, int step, Action<string>? trace = null, double gapSeconds = 0.07)
     {
         var clicks = new List<ReplayClick>();
         double[]? times = null;
@@ -192,6 +192,7 @@ static class SquirrelStudy
                 times = array.EnumerateArray().Select(e => e.GetDouble()).ToArray();
         }
         using var tracker = new SquirrelTracker();
+        tracker.Trace = trace;
         using var video = File.OpenRead(Path.Combine(folder, "clip.avi"));
         using var capture = new VideoCapture(video, VideoCaptureAPIs.FFMPEG, []);
         using var frame = new Mat();
@@ -205,7 +206,7 @@ static class SquirrelStudy
                 continue;
             }
             // times.json이 없는 녹화(10:01 판은 기록 정리 전에 멈췄다)는 실제 평균 간격 70ms로 매긴다.
-            double seconds = times is not null && index < times.Length ? times[index] - times[0] : index * 0.07;
+            double seconds = times is not null && index < times.Length ? times[index] - times[0] : index * gapSeconds;
             lastSeconds = seconds;
             tracker.Observe(frame, TimeSpan.FromSeconds(seconds));
             if (tracker.TryGetClick(out int x, out int y, out string detail))

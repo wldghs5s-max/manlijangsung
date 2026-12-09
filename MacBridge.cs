@@ -121,7 +121,7 @@ static class MacBridge
         int code = virtualKey switch
         {
             0x7A => 0x67,
-            0x23 => 0x77,
+            0x77 => 0x64, // F8(종료)
             _ => -1
         };
         if (code < 0)

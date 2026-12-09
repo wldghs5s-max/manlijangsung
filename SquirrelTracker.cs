@@ -102,6 +102,58 @@ sealed class SquirrelTracker : IDisposable
     private SquirrelSwaps.Result? swapResult;
     private int swapSolvedAt = -1;
 
+    // 미리캡처 스레드가 찍는 프레임을 궤적 판독에 바로 넣는다(TapFrame). 12월 8일 00:35 Windows 판은 캡처가 405장(18ms)이었는데
+    // 메인 루프가 한 장에 60ms 넘게 걸려 238장을 버렸고, 궤적 판독은 초당 15장만 받아 이웃 자리 바꿈을 짧게만 봤다.
+    // 맥 녹화(초당 약 28장)로 맞춰 둔 판독이라 33ms보다 촘촘한 프레임은 건너뛴다.
+    public bool ExternalSwapFeed { get; set; }
+    private const long TapGapMs = 33;
+    private readonly object tapGate = new();
+    private volatile bool tapArmed;
+    private int tapX, tapY;
+    private long lastTapTicks;
+    private long armedTicks;
+    private int tapped;
+    private bool decided;
+    public int TappedFrames => tapped;
+
+    // 미리캡처 스레드에서 부른다. frame은 1920x1080 BGR이어야 한다(아니면 버린다). 건드리지 않고 읽기만 한다.
+    public void TapFrame(Mat frame)
+    {
+        if (!tapArmed || frame.Width != 1920 || frame.Height != 1080 || frame.Type() != MatType.CV_8UC3)
+            return;
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        lock (tapGate)
+        {
+            if (!tapArmed)
+                return;
+            if (lastTapTicks != 0 && System.Diagnostics.Stopwatch.GetElapsedTime(lastTapTicks, nowTicks).TotalMilliseconds < TapGapMs)
+                return;
+            lastTapTicks = nowTicks;
+            swapReader.Add(frame, tapX, tapY);
+            tapped++;
+        }
+    }
+
+    private void ArmTap(bool armed)
+    {
+        lock (tapGate)
+        {
+            if (armed && !tapArmed)
+            {
+                tapX = SlotX(0);
+                tapY = SlotY();
+                armedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+            tapArmed = armed;
+        }
+    }
+
+    private double TapSilentMs()
+    {
+        lock (tapGate)
+            return System.Diagnostics.Stopwatch.GetElapsedTime(Math.Max(lastTapTicks, armedTicks)).TotalMilliseconds;
+    }
+
     private bool wasOpen;
     private TimeSpan missingSince = TimeSpan.MinValue;
     private TimeSpan openedAt;
@@ -192,6 +244,7 @@ sealed class SquirrelTracker : IDisposable
         Cv2.CvtColor(frame, gray, ColorConversionCodes.BGR2GRAY);
         if (!MatchPrompt(out int px, out int py))
         {
+            ArmTap(false); // 판 글귀가 안 보이는 동안(가림 등)은 메인 루프와 같이 궤적 판독에 넣지 않는다
             if (wasOpen && missingSince == TimeSpan.MinValue)
                 missingSince = now;
             if (!wasOpen || missingSince == TimeSpan.MinValue || now - missingSince >= TimeSpan.FromMilliseconds(400))
@@ -224,11 +277,20 @@ sealed class SquirrelTracker : IDisposable
 
         if (clicks >= 1)
         {
+            ArmTap(false);
             Status = "도토리 다람쥐를 한 번 클릭한 뒤 결과를 기다림";
             return;
         }
 
-        swapReader.Add(frame, SlotX(0), SlotY());
+        if (ExternalSwapFeed)
+        {
+            ArmTap(!decided);
+            // 미리캡처가 0.2초 넘게 안 들어오면(캡처 실패로 직접 찍는 중) 이 프레임이라도 넣는다.
+            if (!decided && TapSilentMs() > 200)
+                TapFrame(frame);
+        }
+        else
+            swapReader.Add(frame, SlotX(0), SlotY());
         Rect board = BoardRect();
         List<Blob> blobs = FindSquirrels(frame, board, out Rect? cover);
         lastBlobs = string.Join(" ", blobs.Select(b => $"({b.X:0},{b.Y:0})a{b.Area}"));
@@ -1235,7 +1297,10 @@ sealed class SquirrelTracker : IDisposable
         bool trackSure = ambiguousFrames == 0 && unpaired == 0;
         // 고르는 순서: 궤적 판독이 확실(자리 바꿈 6번, 후보 차 2 이상)하면 궤적, 아니면 기존 추적이 확실할 때 기존 추적,
         // 둘 다 아니면 궤적(10:01 판처럼 기존 추적이 뛰는 다람쥐를 놓친 판에서 궤적이 맞았다), 궤적이 없으면 기존 추적.
-        SquirrelSwaps.Result? swap = SolveSwaps();
+        // 처음 고를 때만 그때까지 모은 프레임으로 새로 푼다. 클릭이 나갈 때까지 프레임마다 다시 고르므로 그 뒤로는 이전 풀이를 쓴다.
+        ArmTap(false);
+        SquirrelSwaps.Result? swap = SolveSwaps(force: !decided);
+        decided = true;
         int pick = swap is not null && (swap.Certain || !trackSure) ? swap.Seat : home;
         string source = swap is null ? "궤적없음 기존추적" : pick == swap.Seat ? "궤적" : "기존추적";
         clickReady = true;
@@ -1246,18 +1311,18 @@ sealed class SquirrelTracker : IDisposable
             : $"불확실 궤적{(swap is null ? "없음" : swap.Certain ? "확실" : "불확실")} 기존추적{home + 1}번 비용차{ambiguousFrames}프레임 짝없는이동{unpaired}";
         Trace?.Invoke($"자리 바꿈 {DescribeMoves()}");
         Trace?.Invoke($"궤적 판독 {(swap is null ? "자리 바꿈 못 봄" : swap.Describe())} | 판 프레임 {swapReader.Count}개");
-        Status = $"도토리 다람쥐 {pick + 1}번 자리 ({clickX},{clickY}) | {source} | 처음 {thief + 1}번 | 섞임 {(now - shuffleStart).TotalSeconds:0.0}초 {trackedFrames}프레임 | {sure} | {(swap is null ? "궤적 없음" : swap.Describe())} | 기존추적 {home + 1}번 | 가림 {occludedFrames} | {(useModel ? "바닥그림(흙·모래)" : "털색")}";
-        Trace?.Invoke($"정지 {Seconds(now)} {Status} 추적={DescribeTracks()}");
+        Status = $"도토리 다람쥐 {pick + 1}번 자리 ({clickX},{clickY}) | {source} | 처음 {thief + 1}번 | 섞임 {(now - shuffleStart).TotalSeconds:0.0}초 {trackedFrames}프레임 | {sure} | {(swap is null ? "궤적 없음" : swap.Describe())} | 기존추적 {home + 1}번 | 가림 {occludedFrames} | {(useModel ? "바닥그림(흙·모래)" : "털색")} | 궤적 프레임 {swapReader.Count}장{(ExternalSwapFeed ? "(미리캡처)" : "")}";
+        Trace?.Invoke($"정지{Seconds(now)} {Status} 추적={DescribeTracks()}");
     }
 
     private string DescribeThief() => thief < 0 ? "미확인" : $"{thief + 1}번";
 
     // 한 번 푸는 데 수백 ms 걸릴 수 있어, 처음 푼 뒤에는 프레임이 30개 넘게 늘었을 때만 다시 푼다.
-    private SquirrelSwaps.Result? SolveSwaps()
+    private SquirrelSwaps.Result? SolveSwaps(bool force = false)
     {
         if (thief < 0)
             return null;
-        if (swapSolvedAt < 0 || swapReader.Count - swapSolvedAt >= 30)
+        if (swapSolvedAt < 0 || swapReader.Count - swapSolvedAt >= 30 || (force && swapReader.Count != swapSolvedAt))
         {
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
             swapResult = swapReader.Solve(thief);
@@ -1295,7 +1360,14 @@ sealed class SquirrelTracker : IDisposable
         acornHits = 0;
         Array.Clear(seatMissing);
         moves.Clear();
+        ArmTap(false);
         swapReader.Clear();
+        lock (tapGate)
+        {
+            lastTapTicks = 0;
+            tapped = 0;
+        }
+        decided = false;
         swapResult = null;
         swapSolvedAt = -1;
         useModel = ForceModel;

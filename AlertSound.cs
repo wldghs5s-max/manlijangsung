@@ -4,31 +4,45 @@ using System.Runtime.InteropServices;
 static class AlertSound
 {
     private static readonly byte[] AlarmWav = BuildAlarm();
+    private static readonly byte[] PingWav = BuildPing();
     private static readonly object Gate = new();
+    private const double ToneAmplitude = 32767 * 0.3; // 부드러운 사인파, 최대의 30%
 
-    public static string EnableLoudOutput()
+    // 알림은 사용자가 정해 둔 Windows 음량 그대로 낸다(예전처럼 시스템 음량을 최대로 올리지 않는다).
+    public static string DescribeOutput()
     {
         if (!OperatingSystem.IsWindows())
             return OperatingSystem.IsMacOS()
                 ? "허풍선 알림은 맥 알림음을 세 번 울립니다."
                 : "알림음은 Windows에서만 납니다.";
-
-        bool wave = waveOutSetVolume(0, 0xFFFFFFFF) == 0;
-        bool endpoint = TrySetEndpointFullVolume();
-        if (endpoint)
-            return "허풍선 알림은 헤드셋(기본 소리 장치)으로 내고, 그 음량을 최대로 올렸습니다. 게임 소리도 함께 커집니다.";
-        if (wave)
-            return "허풍선 알림은 헤드셋으로 냅니다. Windows 볼륨이 낮으면 작을 수 있습니다.";
-        return "허풍선 알림음을 재생합니다. Windows 볼륨을 올려 두세요.";
+        return "허풍선 알림은 기본 소리 장치로, 지금 Windows 음량 그대로 부드럽게 냅니다.";
     }
-
+    // 다람쥐 판 동안 2초마다 울리는 짧은 알림. Windows에서도 경보음(약 1.5초) 대신 짧은 한 음을 낸다.
+    // 경보음이 울리는 중이면 끊지 않고 건너뛴다(PlaySound는 앞 소리를 멈춘다).
     public static void PlayPing()
     {
-        if (!OperatingSystem.IsMacOS())
+        if (OperatingSystem.IsWindows())
         {
-            Play();
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (!Monitor.TryEnter(Gate))
+                    return;
+                try
+                {
+                    PlaySound(PingWav, 0, 0x0004 | 0x0002);
+                }
+                catch (Exception)
+                {
+                }
+                finally
+                {
+                    Monitor.Exit(Gate);
+                }
+            });
             return;
         }
+        if (!OperatingSystem.IsMacOS())
+            return;
 
         ThreadPool.QueueUserWorkItem(_ =>
         {
@@ -58,7 +72,6 @@ static class AlertSound
                 return;
             try
             {
-                waveOutSetVolume(0, 0xFFFFFFFF);
                 PlaySound(AlarmWav, 0, 0x0004 | 0x0002);
             }
             catch (Exception)
@@ -108,28 +121,6 @@ static class AlertSound
         return play is not null && play.WaitForExit(2500) && play.ExitCode == 0;
     }
 
-    private static bool TrySetEndpointFullVolume()
-    {
-        try
-        {
-            var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-            if (enumerator.GetDefaultAudioEndpoint(0, 1, out IMMDevice device) != 0 || device is null)
-                return false;
-
-            Guid iid = new("5CDF2C82-841E-4546-9722-0CF74078229A");
-            if (device.Activate(ref iid, 23, 0, out object activated) != 0 || activated is not IAudioEndpointVolume volume)
-                return false;
-
-            Guid context = Guid.Empty;
-            volume.SetMute(false, ref context);
-            return volume.SetMasterVolumeLevelScalar(1f, ref context) == 0;
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-    }
-
     private static byte[] BuildAlarm()
     {
         const int rate = 44100;
@@ -143,7 +134,19 @@ static class AlertSound
             AddTone(samples, rate, 2480, 220);
             AddSilence(samples, rate, 90);
         }
+        return ToWav(samples, rate);
+    }
 
+    private static byte[] BuildPing()
+    {
+        const int rate = 44100;
+        var samples = new List<short>(rate / 4);
+        AddTone(samples, rate, 2093, 120);
+        return ToWav(samples, rate);
+    }
+
+    private static byte[] ToWav(List<short> samples, int rate)
+    {
         var wav = new byte[44 + (samples.Count * 2)];
         wav[0] = (byte)'R';
         wav[1] = (byte)'I';
@@ -185,8 +188,8 @@ static class AlertSound
         for (int i = 0; i < count; i++)
         {
             double fade = Math.Min(1, Math.Min(i, count - 1 - i) / (rate * 0.004));
-            double wave = Math.Sin(2 * Math.PI * hz * i / rate) >= 0 ? 1 : -1;
-            samples.Add((short)(wave * fade * 32000));
+            double wave = Math.Sin(2 * Math.PI * hz * i / rate);
+            samples.Add((short)(wave * fade * ToneAmplitude));
         }
     }
 
@@ -205,54 +208,8 @@ static class AlertSound
         buffer[offset + 3] = (byte)(value >> 24);
     }
 
-    [DllImport("winmm.dll")]
-    private static extern uint waveOutSetVolume(nint device, uint volume);
-
     [DllImport("winmm.dll", SetLastError = true)]
     private static extern bool PlaySound(byte[] sound, nint module, uint flags);
-
-    [ComImport]
-    [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-    private class MMDeviceEnumerator
-    {
-    }
-
-    [ComImport]
-    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDeviceEnumerator
-    {
-        [PreserveSig] int EnumAudioEndpoints(int dataFlow, uint stateMask, out nint devices);
-        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
-    }
-
-    [ComImport]
-    [Guid("D666063F-1587-4E43-81F1-B948E807363F")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDevice
-    {
-        [PreserveSig] int Activate(ref Guid iid, uint classContext, nint activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object instance);
-    }
-
-    [ComImport]
-    [Guid("5CDF2C82-841E-4546-9722-0CF74078229A")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioEndpointVolume
-    {
-        [PreserveSig] int RegisterControlChangeNotify(nint client);
-        [PreserveSig] int UnregisterControlChangeNotify(nint client);
-        [PreserveSig] int GetChannelCount(out uint count);
-        [PreserveSig] int SetMasterVolumeLevel(float levelDb, ref Guid eventContext);
-        [PreserveSig] int SetMasterVolumeLevelScalar(float level, ref Guid eventContext);
-        [PreserveSig] int GetMasterVolumeLevel(out float levelDb);
-        [PreserveSig] int GetMasterVolumeLevelScalar(out float level);
-        [PreserveSig] int SetChannelVolumeLevel(uint channel, float levelDb, ref Guid eventContext);
-        [PreserveSig] int SetChannelVolumeLevelScalar(uint channel, float level, ref Guid eventContext);
-        [PreserveSig] int GetChannelVolumeLevel(uint channel, out float levelDb);
-        [PreserveSig] int GetChannelVolumeLevelScalar(uint channel, out float level);
-        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid eventContext);
-        [PreserveSig] int GetMute(out bool mute);
-    }
 }
 
 static class MotherboardBeep
