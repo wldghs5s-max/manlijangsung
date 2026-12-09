@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using OpenCvSharp;
 
 // 다람쥐 야바위.
@@ -285,6 +286,10 @@ sealed class SquirrelTracker : IDisposable
                 Trace?.Invoke($"섞임 시작 {Seconds(now)} 도토리={DescribeThief()} 덩어리={lastBlobs}");
             }
         }
+        else
+        {
+            KeepSky(skyAfter);
+        }
 
         // 판이 열린 순간부터 네 마리를 따라간다. 섞임 시작을 늦게 알아채면 첫 자리 바꿈을 놓친다.
         Assign(blobs, cover, now);
@@ -321,6 +326,12 @@ sealed class SquirrelTracker : IDisposable
             return false;
         int seat;
         string why;
+        if (thief < 0 && shuffling && acornFromSky is null && SkyAcornSeat(out string skyWhy) is int skySeat)
+        {
+            thief = skySeat;
+            acornFromSky = skyWhy;
+            Trace?.Invoke($"마지막 클릭 전 도토리 깜박임을 못 봐 자리 위 하늘로 판정: {skySeat + 1}번 | {skyWhy}");
+        }
         if (leftOnly)
         {
             seat = 0;
@@ -344,7 +355,7 @@ sealed class SquirrelTracker : IDisposable
         }
         x = SlotX(seat);
         y = SlotY();
-        detail = $"마지막 클릭 자리{seat + 1} | {why} | {Status}";
+        detail = $"마지막 클릭 자리{seat + 1} | {why}{(acornFromSky is null ? "" : $" | 처음 {thief + 1}번(깜박임 못 봄, {acornFromSky})")} | {Status}";
         return true;
     }
 
@@ -884,8 +895,108 @@ sealed class SquirrelTracker : IDisposable
         return found;
     }
 
+    // 도토리 깜박임을 못 봤을 때의 대신 판정. 12월 9일 00:47 맥 판은 판이 열리는 순간 대장장이 대화창이 판을 덮어
+    // 흰 깜박임을 놓쳤고(도토리=미확인) 임의로 눌러 실패했다. 그런데 도토리는 깜박인 뒤에도 0.5초 넘게 그 자리 위에 떠 있다가
+    // 먼지와 함께 사라진다. 그래서 섞이기 전 프레임마다 네 자리 위 하늘을 잘라 두었다가, 다 섞이고 앉은 뒤(하늘이 비어 있을 때)와
+    // 비교해 혼자만 달라진 프레임이 가장 많은 자리를 도토리 자리로 본다. 여러 자리가 함께 달라진 프레임(창 가림)은 세지 않는다.
+    private const int SkyHalfW = 35, SkyTop = 145, SkyBottom = 55, SkyPixelDiff = 40, SkyChanged = 60, SkyMaxFrames = 150;
+    private readonly List<byte[][]> skyFrames = [];
+    // 섞이는 동안의 하늘. 뛰는 다람쥐는 잠깐만 지나가므로 자리별 중앙값이 빈 하늘이 된다(앉았는지 몰라도 기준을 만들 수 있다).
+    private readonly List<byte[][]> skyAfter = [];
+    private string? acornFromSky;
+
+    private byte[]? SkyPatch(int k)
+    {
+        var rect = new Rect(SlotX(k) - SkyHalfW, SlotY() - SkyTop, SkyHalfW * 2, SkyTop - SkyBottom);
+        if (rect.X < 0 || rect.Y < 0 || rect.Right > gray.Width || rect.Bottom > gray.Height)
+            return null;
+        using var view = new Mat(gray, rect);
+        var bytes = new byte[rect.Width * rect.Height];
+        for (int y = 0; y < rect.Height; y++)
+            Marshal.Copy(view.Ptr(y), bytes, y * rect.Width, rect.Width);
+        return bytes;
+    }
+
+    private void KeepSky(List<byte[][]> list)
+    {
+        if (list.Count >= SkyMaxFrames)
+            return;
+        var patches = new byte[4][];
+        for (int k = 0; k < 4; k++)
+        {
+            if (SkyPatch(k) is not byte[] p)
+                return;
+            patches[k] = p;
+        }
+        list.Add(patches);
+    }
+
+    // 기준 하늘: 섞이는 동안 모은 하늘의 자리별 중앙값(10장 이상일 때), 아니면 지금 프레임.
+    private int? SkyAcornSeat(out string why)
+    {
+        why = "";
+        var reference = new byte[4][];
+        for (int k = 0; k < 4; k++)
+        {
+            if (skyAfter.Count >= 10)
+            {
+                int len = skyAfter[0][k].Length;
+                var median = new byte[len];
+                var column = new byte[skyAfter.Count];
+                for (int i = 0; i < len; i++)
+                {
+                    for (int f = 0; f < skyAfter.Count; f++)
+                        column[f] = skyAfter[f][k][i];
+                    Array.Sort(column);
+                    median[i] = column[column.Length / 2];
+                }
+                reference[k] = median;
+            }
+            else if (SkyPatch(k) is byte[] p)
+            {
+                reference[k] = p;
+            }
+            else
+            {
+                return null;
+            }
+        }
+        var counts = new int[4];
+        int alone = 0, crowded = 0;
+        foreach (byte[][] patches in skyFrames)
+        {
+            int changedSeat = -1, changed = 0;
+            for (int k = 0; k < 4; k++)
+            {
+                int n = 0;
+                byte[] a = patches[k], b = reference[k];
+                for (int i = 0; i < a.Length; i++)
+                    n += Math.Abs(a[i] - b[i]) > SkyPixelDiff ? 1 : 0;
+                if (n >= SkyChanged)
+                {
+                    changed++;
+                    changedSeat = k;
+                }
+            }
+            if (changed == 1)
+            {
+                counts[changedSeat]++;
+                alone++;
+            }
+            else if (changed > 1)
+            {
+                crowded++;
+            }
+        }
+        int best = Enumerable.Range(0, 4).OrderByDescending(k => counts[k]).First();
+        int second = Enumerable.Range(0, 4).Where(k => k != best).Max(k => counts[k]);
+        why = $"하늘 혼자 달라진 프레임 {string.Join("/", counts)} (섞이기 전 {skyFrames.Count}장, 여럿 달라짐 {crowded}장)";
+        return counts[best] >= 3 && counts[best] >= 2 * Math.Max(1, second) ? best : null;
+    }
+
     private void ObserveAcorn(Mat frame, Rect board, TimeSpan now)
     {
+        KeepSky(skyFrames);
         List<(double X, double Y, int Area)> whites = FindWhites(frame, board);
         foreach (WhiteSpot spot in whiteSpots)
             spot.SeenNow = false;
@@ -1197,6 +1308,17 @@ sealed class SquirrelTracker : IDisposable
         if (now - settledSince < TimeSpan.FromMilliseconds(450))
             return;
 
+        if (thief < 0 && !decided && SkyAcornSeat(out string skyWhy) is int skySeat)
+        {
+            thief = skySeat;
+            acornFromSky = skyWhy;
+            Trace?.Invoke($"도토리 깜박임을 못 봐 자리 위 하늘로 판정: {skySeat + 1}번 | {skyWhy}");
+        }
+        else if (thief >= 0 && !decided && Trace is not null)
+        {
+            int? check = SkyAcornSeat(out string checkWhy);
+            Trace($"하늘 판정 점검: 깜박임 {thief + 1}번, 하늘 {(check is int c ? $"{c + 1}번" : "모름")} | {checkWhy}");
+        }
         if (thief < 0)
         {
             Status = "섞임은 끝났지만 도토리 깜박임을 보지 못해 고르지 않음";
@@ -1227,7 +1349,7 @@ sealed class SquirrelTracker : IDisposable
             : $"불확실 궤적{(swap is null ? "없음" : swap.Certain ? "확실" : "불확실")} 기존추적{home + 1}번 비용차{ambiguousFrames}프레임 짝없는이동{unpaired}";
         Trace?.Invoke($"자리 바꿈 {DescribeMoves()}");
         Trace?.Invoke($"궤적 판독 {(swap is null ? "자리 바꿈 못 봄" : swap.Describe())} | 판 프레임 {swapReader.Count}개");
-        Status = $"도토리 다람쥐 {pick + 1}번 자리 ({clickX},{clickY}) | {source} | 처음 {thief + 1}번 | 섞임 {(now - shuffleStart).TotalSeconds:0.0}초 {trackedFrames}프레임 | {sure} | {(swap is null ? "궤적 없음" : swap.Describe())} | 기존추적 {home + 1}번 | 가림 {occludedFrames} | {(useModel ? "바닥그림(흙·모래)" : "털색")} | 궤적 프레임 {swapReader.Count}장{(ExternalSwapFeed ? "(미리캡처)" : "")}";
+        Status = $"도토리 다람쥐 {pick + 1}번 자리 ({clickX},{clickY}) | {source} | 처음 {thief + 1}번{(acornFromSky is null ? "" : $"(깜박임 못 봄, {acornFromSky})")} | 섞임 {(now - shuffleStart).TotalSeconds:0.0}초 {trackedFrames}프레임 | {sure} | {(swap is null ? "궤적 없음" : swap.Describe())} | 기존추적 {home + 1}번 | 가림 {occludedFrames} | {(useModel ? "바닥그림(흙·모래)" : "털색")} | 궤적 프레임 {swapReader.Count}장{(ExternalSwapFeed ? "(미리캡처)" : "")}";
         Trace?.Invoke($"정지{Seconds(now)} {Status} 추적={DescribeTracks()}");
     }
 
@@ -1275,6 +1397,9 @@ sealed class SquirrelTracker : IDisposable
         Array.Clear(seatMissing);
         moves.Clear();
         ArmTap(false);
+        skyFrames.Clear();
+        skyAfter.Clear();
+        acornFromSky = null;
         swapReader.Clear();
         lock (tapGate)
         {
