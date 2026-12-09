@@ -927,7 +927,7 @@ static class LiveRunner
                 if (squirrels.WantsFastFrames
                     && !squirrelCovered
                     && squirrelFullAt != TimeSpan.MinValue
-                    && now - squirrelFullAt < TimeSpan.FromMilliseconds(500))
+                    && clock.Elapsed - squirrelFullAt < TimeSpan.FromMilliseconds(500))
                 {
                     try
                     {
@@ -978,7 +978,7 @@ static class LiveRunner
 
                 try
                 {
-                    RepairDialog dialog = screen.ReadDialog(normalized);
+                    RepairDialog dialog = screen.ReadDialog(normalized, readText: !squirrels.IsOpen);
                     BrickStock stock = screen.ReadStock(normalized);
                     hud.Read(normalized, out string? map, out int? x, out int? y);
                     bool squirrelPrompt = squirrels.ShowsPrompt(normalized);
@@ -1018,7 +1018,8 @@ static class LiveRunner
                     squirrelRecorder.Observe(normalized, now, squirrels.IsOpen);
                     bool puzzleOpen = puzzles.IsOpen;
                     bool squirrelOpen = squirrels.IsOpen;
-                    squirrelFullAt = squirrelOpen ? now : TimeSpan.MinValue;
+                    // 전체 판독이 끝난 시각(시계)으로 잰다. 찍힌 시각으로 재면 전체 판독이 0.5초 가까이 걸릴 때 빠른 판독이 영영 안 돈다.
+                    squirrelFullAt = squirrelOpen ? clock.Elapsed : TimeSpan.MinValue;
                     if (!squirrelOpen)
                         squirrelFastFrames = 0;
                     if (squirrels.JustOpened)
