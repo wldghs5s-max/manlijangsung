@@ -601,6 +601,13 @@ static class LiveRunner
                     framePump = targetWindow != 0 && (OperatingSystem.IsMacOS() || OperatingSystem.IsWindows())
                         ? new SquirrelFramePump(capturer.TryCapture, clock)
                         : null;
+                    // 궤적 판독은 미리캡처 스레드에서 찍히는 대로 받는다(메인 루프가 느려 버려지는 프레임 포함).
+                    squirrels.ExternalSwapFeed = framePump is not null;
+                    if (framePump is not null)
+                    {
+                        var tapFrame = new Mat();
+                        framePump.Tap = shot => squirrels.TapFrame(PlaceFrame(shot, tapFrame));
+                    }
                     input = new FieldInput(targetWindow, options.DryRun);
                     lastReason = null;
                     lastHold = null;

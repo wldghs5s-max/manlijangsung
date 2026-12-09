@@ -37,33 +37,49 @@ sealed class SquirrelSwaps
 
     private static readonly (int A, int B)[][] Candidates = BuildCandidates();
 
+    // 실전에서는 미리캡처 스레드가 Add를 부르고(SquirrelTracker.TapFrame), 메인 루프가 Solve를 부른다.
+    private readonly object gate = new();
     private readonly List<byte[]> frames = [];
     private readonly Mat small = new();
 
-    public int Count => frames.Count;
+    public int Count
+    {
+        get
+        {
+            lock (gate)
+                return frames.Count;
+        }
+    }
 
-    public void Clear() => frames.Clear();
+    public void Clear()
+    {
+        lock (gate)
+            frames.Clear();
+    }
 
     public void Add(Mat frame, int seat0X, int seatY)
     {
-        if (frames.Count >= MaxFrames)
-            return;
-        var rect = new Rect(seat0X - Left, seatY - Up, W * 2, H * 2);
-        if (rect.X < 0 || rect.Y < 0 || rect.Right > frame.Width || rect.Bottom > frame.Height)
-            return;
-        using var view = new Mat(frame, rect);
-        Cv2.Resize(view, small, new Size(W, H), 0, 0, InterpolationFlags.Area);
-        var buffer = new byte[W * H * 3];
-        if (small.IsContinuous())
+        lock (gate)
         {
-            Marshal.Copy(small.Data, buffer, 0, buffer.Length);
+            if (frames.Count >= MaxFrames)
+                return;
+            var rect = new Rect(seat0X - Left, seatY - Up, W * 2, H * 2);
+            if (rect.X < 0 || rect.Y < 0 || rect.Right > frame.Width || rect.Bottom > frame.Height)
+                return;
+            using var view = new Mat(frame, rect);
+            Cv2.Resize(view, small, new Size(W, H), 0, 0, InterpolationFlags.Area);
+            var buffer = new byte[W * H * 3];
+            if (small.IsContinuous())
+            {
+                Marshal.Copy(small.Data, buffer, 0, buffer.Length);
+            }
+            else
+            {
+                for (int y = 0; y < H; y++)
+                    Marshal.Copy(small.Ptr(y), buffer, y * W * 3, W * 3);
+            }
+            frames.Add(buffer);
         }
-        else
-        {
-            for (int y = 0; y < H; y++)
-                Marshal.Copy(small.Ptr(y), buffer, y * W * 3, W * 3);
-        }
-        frames.Add(buffer);
     }
 
     public sealed record Swap(int First, int Last, (int A, int B)[] Pairs, double Cost, double Next, int Before, int After);
@@ -82,20 +98,22 @@ sealed class SquirrelSwaps
     // startSeat: 도토리가 들어간 처음 자리(0~3). 자리 바꿈이 하나도 안 보이면 null.
     public Result? Solve(int startSeat)
     {
+        List<byte[]> frames;
+        lock (gate)
+            frames = [.. this.frames];
         if (frames.Count < 8 || startSeat is < 0 or > 3)
             return null;
-        byte[] reference = Median();
+        byte[] reference = Median(frames);
         int n = frames.Count;
         var raw = new List<(double X, double Y, int Area)>[n][];
-        using var high = new Mat(H, W, MatType.CV_8UC1);
-        using var low = new Mat(H, W, MatType.CV_8UC1);
-        var highBytes = new byte[W * H];
-        var lowBytes = new byte[W * H];
-        for (int f = 0; f < n; f++)
+        // 미리캡처로 초당 30장을 모으면 판 하나가 250장 안팎이라 프레임마다 나눠 푼다.
+        Parallel.For(0, n, f =>
         {
+            using var high = new Mat(H, W, MatType.CV_8UC1);
+            using var low = new Mat(H, W, MatType.CV_8UC1);
+            var highBytes = new byte[W * H];
+            var lowBytes = new byte[W * H];
             byte[] px = frames[f];
-            Array.Clear(highBytes);
-            Array.Clear(lowBytes);
             for (int y = 12; y < H - 12; y++)
             {
                 bool isHigh = y < HighY;
@@ -116,7 +134,7 @@ sealed class SquirrelSwaps
             Marshal.Copy(lowBytes, 0, low.Data, lowBytes.Length);
             // 판이 열리며 밝아지는 첫 프레임들은 판 전체가 한 덩어리(넓이 9000~19000)로 잡힌다. 뛰는 다람쥐는 위 700, 아래 2200 안팎이다.
             raw[f] = [Components(high, 60, 1500), Components(low, 90, 4000)];
-        }
+        });
 
         // 여러 프레임 같은 칸에 머무는 덩어리(도토리 빛, 커서, 판 장식)는 뛰는 다람쥐가 아니다.
         var cellCount = new Dictionary<(long, long), int>();
@@ -175,7 +193,10 @@ sealed class SquirrelSwaps
                 continue;
             // 3프레임 넘게 보이면서 위·아래 덩어리가 x로 20픽셀도 안 움직인 구간은 자리 바꿈이 아니다
             // (판이 열릴 때 도토리 빛이 한 자리 위에서 깜박이는 동안. 040315 녹화에서 사건 하나로 잡혔다).
-            if (last - first + 1 >= 3 && Spread(clean, first, last, true) <= 20 && Spread(clean, first, last, false) <= 20)
+            // 단, 위·아래가 서로 반대로 움직였으면 자리 바꿈이다. 12월 8일 00:35 Windows 판(초당 15장)에서 이웃 자리 바꿈(3↔4, 1↔2)은
+            // 뛰는 한가운데 4~5프레임만 찍혀 x가 15~19픽셀밖에 안 움직였고, 이 조건에 걸려 두 번 다 버려져 2번(정답 1번)을 눌렀다.
+            if (last - first + 1 >= 3 && Spread(clean, first, last, true) <= 20 && Spread(clean, first, last, false) <= 20
+                && !Opposite(clean, first, last))
                 continue;
             double best = double.MaxValue, next = double.MaxValue;
             (int A, int B)[] bestPairs = Candidates[0];
@@ -215,6 +236,20 @@ sealed class SquirrelSwaps
         return swaps.Count == 0 ? null : new Result(seat, swaps);
     }
 
+    // 위 덩어리와 아래 덩어리가 구간 처음에서 끝까지 x로 반대 방향으로 6픽셀 넘게 갔는지(뛰는 두 마리). 도토리 빛은 제자리에 있다.
+    private static bool Opposite((List<(double X, double Y, int Area)> High, List<(double X, double Y, int Area)> Low)[] clean, int first, int last)
+    {
+        static double? Shift(IEnumerable<List<(double X, double Y, int Area)>> bands)
+        {
+            var xs = bands.Where(b => b.Count > 0).Select(b => b.MaxBy(c => c.Area).X).ToList();
+            return xs.Count >= 2 ? xs[^1] - xs[0] : null;
+        }
+        var range = Enumerable.Range(first, last - first + 1);
+        double? high = Shift(range.Select(f => clean[f].High));
+        double? low = Shift(range.Select(f => clean[f].Low));
+        return high is double h && low is double l && h * l < 0 && Math.Abs(h) >= 6 && Math.Abs(l) >= 6;
+    }
+
     private static double Spread((List<(double X, double Y, int Area)> High, List<(double X, double Y, int Area)> Low)[] clean, int first, int last, bool high)
     {
         double lo = double.MaxValue, hi = double.MinValue;
@@ -229,7 +264,7 @@ sealed class SquirrelSwaps
         return hi < lo ? 0 : hi - lo;
     }
 
-    private byte[] Median()
+    private static byte[] Median(List<byte[]> frames)
     {
         int n = frames.Count;
         int m = Math.Min(n, MedianFrames);

@@ -23,6 +23,10 @@ sealed class SquirrelFramePump : IDisposable
     private TimeSpan wantedAt = TimeSpan.MinValue;
     private volatile bool disposed;
 
+    // 찍을 때마다(줄에 넣기 전, 이 스레드에서) 부른다. 메인 루프가 느려 줄에서 버려지는 프레임도 궤적 판독은 받게 한다.
+    // 프레임은 읽기만 해야 한다. 예외는 삼킨다.
+    public Action<Mat>? Tap { get; set; }
+
     public int Captured { get; private set; }
     public int Dropped { get; private set; }
     public int Failed { get; private set; }
@@ -111,6 +115,16 @@ sealed class SquirrelFramePump : IDisposable
             }
             TimeSpan at = clock.Elapsed;
             double ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            if (ok && Tap is Action<Mat> tap)
+            {
+                try
+                {
+                    tap(frame);
+                }
+                catch
+                {
+                }
+            }
             lock (gate)
             {
                 if (!ok || wantedAt == TimeSpan.MinValue)

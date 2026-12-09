@@ -78,6 +78,18 @@ for (int i = 0; i < args.Length; i++)
         string? labDump = i + 1 < args.Length ? args[++i] : null;
         return PuzzleLab.Run(labRoot, labDump); // 기록 영상만 읽는다. 게임에 입력을 보내지 않는다.
     }
+    if (arg == "--squirrel-replay" && i + 1 < args.Length)
+    {
+        // 실전 다람쥐 녹화 한 판(봉황기록/다람쥐/<시각>)을 실전과 같은 규칙으로 다시 풀어 본다. 게임에 입력을 보내지 않는다.
+        BundledFiles.Prepare();
+        string folder = args[++i];
+        int replayStep = i + 1 < args.Length && int.TryParse(args[i + 1], out int s) ? s : 1;
+        double gap = double.TryParse(Environment.GetEnvironmentVariable("SQUIRREL_GAP"), out double g) ? g : 0.07;
+        bool verbose = Environment.GetEnvironmentVariable("SQUIRREL_TRACE") == "1";
+        foreach (var c in SquirrelStudy.ReplayRecording(folder, replayStep, verbose ? Console.WriteLine : null, gap))
+            Console.WriteLine($"{c.Seconds:0.000}초 클릭 ({c.X},{c.Y}) {c.Detail}");
+        return 0;
+    }
     if (arg == "--hangul-test")
         return Dubeolsik.SelfTest();
     if (arg == "--pump-test")
