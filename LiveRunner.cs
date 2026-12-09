@@ -195,6 +195,12 @@ static class LiveRunner
         using var screen = new RepairScreen();
         using var hud = new HudReader();
         using var puzzles = new CharacterPuzzleReader("live");
+        // 합성 판독을 뒤에서 돌려 판독 중에도 화면을 계속 모은다(15초 판 세 번 넣기, CharacterPuzzleReader.BackgroundComposite).
+        puzzles.BackgroundComposite = true;
+        puzzles.WarmUp();
+        var puzzleTimer = new PuzzleTimer();
+        // 판의 남은시간으로 넣을 때를 정한다(15초 판 대응).
+        var puzzleClock = new PuzzleClock();
         using var squirrelRecorder = new SquirrelRecorder();
         using var squirrels = new SquirrelTracker();
         var vision = new WallVision();
@@ -229,6 +235,9 @@ static class LiveRunner
         TimeSpan unknownDialogSince = TimeSpan.MinValue;
         // 봇이 스스로 멈춘 상태인지(사용자가 F11로 멈춘 것과 구분). 스스로 멈춘 동안에도 허풍선·다람쥐는 계속 본다.
         bool autoPaused = false;
+        // 서버 연결 확인 창이나 0초에 멈춘 판으로 멈췄으면 자동 재개하지 않는다. 사용자가 F11을 눌러야 풀린다.
+        // 12/8 22:41: 끊김 창 뒤에 남은 판을 보고 자동 재개와 멈춤을 3분 넘게 되풀이했고, 22:44:37에는 '가가가가가가'를 넣었다.
+        bool disconnectPaused = false;
         TimeSpan pausedWatchAt = TimeSpan.MinValue;
         // 멈춘 시각. 재개할 때 3초 넘게 멈춰 있었으면 미니게임 기록·판 시계·다람쥐 판 상태를 새로 시작한다.
         TimeSpan pausedSince = TimeSpan.MinValue;
@@ -237,6 +246,13 @@ static class LiveRunner
         bool pausedWithSquirrel = false;
         // 자동 재개: 다음 바퀴에서 F11 시작과 똑같이 처리한다(재개 처리를 건너뛰면 멈춘 시각·기록이 남는다).
         bool autoResumeRequested = false;
+        // 허풍선 경계(PuzzleGuard.cs): 10분 안에 새 허풍선 판이 4번 이상이면, 판이 끝난 뒤 국내성비서로 국내성에 가서 멈추고 소리로 알린다.
+        var puzzleGuard = new PuzzleGuard();
+        bool puzzleGuardPending = false;
+        bool puzzleGuardPaused = false;
+        TimeSpan puzzleGuardStartedAt = TimeSpan.MinValue;
+        TimeSpan puzzleGuardAlarmAt = TimeSpan.MinValue;
+        int puzzleGuardAlarms = 0;
         // 붙여넣기(Cmd+V)가 칸에 안 들어간 연속 횟수. 2번이면 이번 실행에서는 두벌식 치기만 쓴다.
         int pasteMisses = 0;
         bool pasteOff = false;
@@ -300,7 +316,8 @@ static class LiveRunner
         using var checkRaw = new Mat();
         using var checkFrame = new Mat();
 
-        // 입력칸 칸 수를 새로 캡처해 센다. 0.15초와 0.35초에 보고 같으면 그 값, 다르면 0.6초 값을 쓴다.
+        // 입력칸 칸 수를 새로 캡처해 센다. 0.08초와 0.2초쯤에 보고 같으면 그 값, 다르면 0.25초 더 기다린 값을 쓴다.
+        // (12/9: 예전 0.15/0.35초. 제출 한 번이 3초라 15초 판에 두 번밖에 못 넣어 줄였다. 두 번 본 값이 다르면 더 기다리는 안전장치는 그대로.)
         int ReadPuzzleCells(out Mat? shot)
         {
             Mat? last = null;
@@ -312,9 +329,9 @@ static class LiveRunner
                 last = placed;
                 return PuzzleField.CountCells(placed);
             }
-            Thread.Sleep(150);
+            Thread.Sleep(80);
             int first = Read();
-            Thread.Sleep(200);
+            Thread.Sleep(120);
             int second = Read();
             int result = second;
             if (first != second)
@@ -335,35 +352,76 @@ static class LiveRunner
                 string dir = Path.Combine(RunData.Root, "허풍선");
                 Directory.CreateDirectory(dir);
                 string file = Path.Combine(dir, $"입력칸-{DateTime.Now:yyyyMMdd-HHmmss}-{tag}.jpg");
-                if (Cv2.ImEncode(".jpg", shot, out byte[] encoded))
-                    File.WriteAllBytes(file, encoded);
+                // 저장(JPEG 압축)은 뒤에서 한다. 제출 중 OK를 누르기 전에 기다리지 않게(12/9). 캡처 버퍼는 다시 쓰이므로 복사해 넘긴다.
+                Mat copy = shot.Clone();
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        if (Cv2.ImEncode(".jpg", copy, out byte[] encoded))
+                            File.WriteAllBytes(file, encoded);
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        copy.Dispose();
+                    }
+                });
             }
             catch
             {
             }
         }
 
-        // OK 뒤 1초, 1.7초에 화면을 본다. 판이 닫혔거나 입력칸이 비었으면(실패 횟수가 바뀌면 칸이 비워진다) 게임이 답을 받은 것이다.
+        // OK 뒤 0.15초부터 0.1초마다 2.5초까지 화면을 본다(12/9 0.25초·0.15초에서 줄임). 판이 닫혔거나 입력칸이 비었으면(실패 횟수가 바뀌면 칸이 비워진다) 게임이 답을 받은 것이다.
+        // 예전에는 1초 뒤에 처음 봐서 제출 한 번에 약 3초가 걸렸다. 15초 판에서 세 번 넣으려고 빨리 본다.
+        // 판이 안 보이는 것은 두 번 이어서 그럴 때만 닫힘으로 본다(한 장이 흐려 판을 놓치는 경우).
         // 판이 그대로이고 칸에 글자가 남아 있으면 게임이 제출을 받지 않은 것이다.
         // 22:19 2회차: OK 전 확인은 6/6칸이었는데 OK 뒤 칸에는 "구마불ㅋ"만 남았고 실패 횟수도 창도 그대로였다.
+        bool kickedAfterOk = false;
+        string sendTiming = "";
         PuzzleAfterOk ReadAfterOk(out int cellsLeft, out Mat? shot)
         {
             cellsLeft = -1;
             shot = null;
-            // 1.0초, 1.7초, 2.5초에 본다. 게임 반응이 늦을 때 "무시됨"으로 잘못 보고 Enter로 두 번 제출하지 않게 2.5초까지 기다린다.
-            for (int i = 0; i < 3; i++)
+            // 게임 반응이 늦을 때 "무시됨"으로 잘못 보고 Enter로 두 번 제출하지 않게 무시됨 판단은 2.5초까지 기다린다.
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            int hiddenStreak = 0;
+            Thread.Sleep(150);
+            while (true)
             {
-                Thread.Sleep(i == 0 ? 1000 : i == 1 ? 700 : 800);
-                if (capturer is null || !capturer.TryCapture(checkRaw) || checkRaw.Empty())
-                    continue;
-                Mat placed = PlaceFrame(checkRaw, checkFrame);
-                shot = placed;
-                if (!puzzles.PanelVisible(placed))
-                    return PuzzleAfterOk.Closed;
-                cellsLeft = PuzzleField.CountCells(placed);
-                if (cellsLeft == 0)
-                    return PuzzleAfterOk.Cleared;
+                if (capturer is not null && capturer.TryCapture(checkRaw) && !checkRaw.Empty())
+                {
+                    Mat placed = PlaceFrame(checkRaw, checkFrame);
+                    shot = placed;
+                    // 12/9 01:35: 세 번째 OK 뒤 "서버와의 연결이 끊어졌습니다. 재접속을 시도하시겠습니까?" 창이 판 위에 떴는데
+                    // 판과 입력칸이 그대로라 무시됨으로 보고 Enter를 눌러 재접속(OK)을 눌렀다. 창이 보이면 더 누르지 않는다.
+                    if (hud.HasSystemConfirmDialog(placed))
+                    {
+                        kickedAfterOk = true;
+                        return PuzzleAfterOk.Closed;
+                    }
+                    if (!puzzles.PanelVisible(placed))
+                    {
+                        if (++hiddenStreak >= 2)
+                            return PuzzleAfterOk.Closed;
+                    }
+                    else
+                    {
+                        hiddenStreak = 0;
+                        cellsLeft = PuzzleField.CountCells(placed);
+                        if (cellsLeft == 0)
+                            return PuzzleAfterOk.Cleared;
+                    }
+                }
+                if (watch.Elapsed >= TimeSpan.FromMilliseconds(2500))
+                    break;
+                Thread.Sleep(100);
             }
+            if (hiddenStreak >= 1)
+                return PuzzleAfterOk.Closed;
             return cellsLeft < 0 ? PuzzleAfterOk.Unknown : PuzzleAfterOk.Ignored;
         }
 
@@ -379,7 +437,8 @@ static class LiveRunner
                 if (capturer is null || !capturer.TryCapture(checkRaw) || checkRaw.Empty())
                     return false;
                 Mat placed = PlaceFrame(checkRaw, checkFrame);
-                if (puzzles.PanelVisible(placed) || !hud.HasSystemConfirmDialog(placed))
+                // 판이 멈춘 채 확인 창 뒤에 남아 있을 수 있다(12/7 01:27). 판이 보이든 말든 확인 창이 두 번 다 보이면 끊긴 것이다.
+                if (!hud.HasSystemConfirmDialog(placed))
                     return false;
             }
             return true;
@@ -399,6 +458,9 @@ static class LiveRunner
                 return PuzzleSend.TypeFailed;
             string tag = $"제출{escalation + 1}";
             var steps = new List<string>();
+            var sendWatch = System.Diagnostics.Stopwatch.StartNew();
+            sendTiming = "";
+            void Mark(string name) => sendTiming += $"{name} {sendWatch.Elapsed.TotalSeconds:0.00} ";
             try
             {
                 input.BringToFront();
@@ -417,7 +479,7 @@ static class LiveRunner
                     if (tries > 0 && PuzzleKickedOut())
                     {
                         afterState = PuzzleAfterOk.Closed;
-                        note = $"{tag} | 판이 사라지고 서버 연결 확인 창이 떠서 넣기를 멈춤 | {string.Join(", ", steps)}";
+                        note = $"{tag} | 서버 연결 확인 창이 떠서 넣기를 멈춤 | {string.Join(", ", steps)}";
                         return PuzzleSend.Sent;
                     }
                     int method = recover;
@@ -430,7 +492,9 @@ static class LiveRunner
                         continue;
                     }
                     typedAny = true;
+                    Mark("입력");
                     int cells = ReadPuzzleCells(out Mat? shot);
+                    Mark("칸확인");
                     // 붙여넣기 뒤 칸이 비어 있으면 게임이 Cmd+V를 받지 않은 것이다. 시도를 하나 쓰지 않고 바로 두벌식으로 친다.
                     if (method == 0 && cells == 0)
                     {
@@ -448,7 +512,7 @@ static class LiveRunner
                         if (PuzzleKickedOut())
                         {
                             afterState = PuzzleAfterOk.Closed;
-                            note = $"{tag} {round}번째 | 판이 사라지고 서버 연결 확인 창이 떠서 넣기를 멈춤 | {string.Join(", ", steps)}";
+                            note = $"{tag} {round}번째 | 서버 연결 확인 창이 떠서 넣기를 멈춤 | {string.Join(", ", steps)}";
                             return PuzzleSend.Sent;
                         }
                         if (input.TypePuzzleText(answer, method, wholeWord, out string typedIme))
@@ -485,15 +549,31 @@ static class LiveRunner
 
                     // 여기서는 칸 수와 상관없이 제출한다.
                     SavePuzzleFieldShot(shot, $"{tag}-{round}번째-OK전{cells}칸");
-                    if (PuzzleKickedOut())
+                    // 칸 수를 센 화면에 확인 창이 없으면 다시 캡처하지 않는다(제출 시간 줄이기). 있거나 화면이 없으면 두 번 확인한다.
+                    if ((shot is null || hud.HasSystemConfirmDialog(shot)) && PuzzleKickedOut())
                     {
                         afterState = PuzzleAfterOk.Closed;
-                        note = $"{tag} {round}번째 | OK 직전 판이 사라지고 서버 연결 확인 창이 떠서 누르지 않음 | {string.Join(", ", steps)} | {ime}";
+                        note = $"{tag} {round}번째 | OK 직전 서버 연결 확인 창이 떠서 누르지 않음 | {string.Join(", ", steps)} | {ime}";
                         return PuzzleSend.Sent;
                     }
+                    kickedAfterOk = false;
                     input.ClickPuzzleOk();
+                    Mark("OK");
                     PuzzleAfterOk after = ReadAfterOk(out int left, out Mat? afterShot);
-                    SavePuzzleFieldShot(afterShot, $"{tag}-{round}번째-OK뒤-{after}");
+                    Mark("결과");
+                    SavePuzzleFieldShot(afterShot, $"{tag}-{round}번째-OK뒤-{(kickedAfterOk ? "서버확인창" : after.ToString())}");
+                    if (kickedAfterOk)
+                    {
+                        afterState = PuzzleAfterOk.Closed;
+                        note = $"{tag} {round}번째 | OK 뒤 서버 연결 확인 창이 떠서 더 누르지 않음(Enter·RETRY 안 함) | 입력칸 {cells}/{expected}칸 | {ime}";
+                        return PuzzleSend.Sent;
+                    }
+                    if (after == PuzzleAfterOk.Ignored && PuzzleKickedOut())
+                    {
+                        afterState = PuzzleAfterOk.Closed;
+                        note = $"{tag} {round}번째 | OK 뒤 서버 연결 확인 창이 떠서 Enter를 누르지 않음 | {ime}";
+                        return PuzzleSend.Sent;
+                    }
                     if (after == PuzzleAfterOk.Ignored)
                     {
                         input.PressPuzzleReturn();
@@ -660,6 +740,21 @@ static class LiveRunner
 
                     if (OperatingSystem.IsMacOS() && targetWindow != 0)
                         log.Write($"[초점 확인] 게임 창 앞: {(MacBridge.IsFront(targetWindow) ? "예" : "아니오")} | 접근성 초점 pid {MacBridge.FocusedPid()} (0이면 창 순서로 판단)");
+                    if (puzzleGuardPaused)
+                    {
+                        puzzleGuardPaused = false;
+                        if (autoResuming)
+                        {
+                            log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] [허풍선 경계] 멈춰 있는 동안 미니게임이 떠 처리합니다. 끝나면 다시 멈춥니다.");
+                        }
+                        else
+                        {
+                            pilot.ReleaseRetreat();
+                            puzzleGuard.Clear();
+                            puzzleGuardPending = false;
+                            log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] [허풍선 경계 해제] F11로 다시 켰습니다. 국내성이면 장안성 비서로 만리장성에 돌아가고, 만리장성이면 순찰을 잇습니다.");
+                        }
+                    }
                     string titleText = targetWindow == 0 ? "주 모니터 전체 화면" : GetWindowTitle(targetWindow);
                     string rectNote = targetWindow == 0 ? "" : $" | HWND=0x{targetWindow:X} {DescribeClientRect(targetWindow)}";
                     log.Write($"[실행 시작] 대상: {titleText}{rectNote} (일시정지: F11 / 종료: END)");
@@ -678,9 +773,19 @@ static class LiveRunner
 
                 if (ev is HotkeyEvent.Started or HotkeyEvent.Paused)
                     autoPaused = false;
+                if (ev == HotkeyEvent.Started)
+                    disconnectPaused = false;
 
                 if (!hotkey.Running)
                 {
+                    // 허풍선 경계로 멈춘 동안 30초마다 알람을 다시 울린다(10번까지).
+                    if (puzzleGuardPaused && puzzleGuardAlarms < 10 && clock.Elapsed - puzzleGuardAlarmAt >= TimeSpan.FromSeconds(30))
+                    {
+                        puzzleGuardAlarmAt = clock.Elapsed;
+                        puzzleGuardAlarms++;
+                        AlertSound.Play();
+                        log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] [허풍선 경계] 알람 {puzzleGuardAlarms}/10 | 국내성에서 멈춰 있습니다. 확인 뒤 F11로 다시 켜세요.");
+                    }
                     if (pausedSince == TimeSpan.MinValue)
                     {
                         pausedSince = clock.Elapsed;
@@ -690,6 +795,7 @@ static class LiveRunner
                     // 봇이 스스로 멈춘 경우(팝업·대화창·HUD 사라짐 등) 허풍선이나 다람쥐가 뜨면 바로 다시 움직인다.
                     // 멈춘 채로 두면 미니게임이 시간 초과로 실패하고, 그 뒤 서버 연결 확인 창과 접속 차단으로 이어진다(12/5 22:20).
                     if (autoPaused
+                        && !disconnectPaused
                         && capturer is not null
                         && input is not null
                         && (pausedWatchAt == TimeSpan.MinValue || clock.Elapsed - pausedWatchAt >= TimeSpan.FromMilliseconds(300)))
@@ -700,6 +806,14 @@ static class LiveRunner
                             if (capturer.TryCapture(raw) && !raw.Empty())
                             {
                                 Mat watched = PlaceFrame(raw, frame);
+                                if (hud.HasSystemConfirmDialog(watched))
+                                {
+                                    // 끊김 확인 창이 보이면 판이 남아 있어도 다시 움직이지 않는다.
+                                    disconnectPaused = true;
+                                    log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] [자동 재개 안 함] 서버 연결 확인 창이 보입니다. 직접 확인한 뒤 F11로 재개하세요.");
+                                    hotkeyWatcher.SleepInterruptible(50, cts.Token);
+                                    continue;
+                                }
                                 bool puzzleSeen = puzzles.PanelVisible(watched);
                                 bool squirrelSeen = !puzzleSeen && squirrels.ShowsPrompt(watched);
                                 if (puzzleSeen || squirrelSeen)
@@ -936,6 +1050,48 @@ static class LiveRunner
                         puzzleEpisodeStart = puzzleOpen ? now : TimeSpan.MinValue;
                     }
                     puzzleBusy = puzzleOpen || squirrelOpen || puzzleArchive.Capturing;
+                    // 판의 남은시간을 읽는다(12/7 01:27 판은 60초가 아니라 15초로 시작해 시간 초과로 끊겼다).
+                    // 15초 판이면 열린 뒤 10초(남은 5초)에 읽은 만큼 넣는다. 60초 판은 남은 5초를 두 번 읽으면 넣는다.
+                    if (puzzleArchive.JustOpened || !puzzleOpen)
+                        puzzleClock.Reset();
+                    puzzleClock.Update(now, puzzleOpen && puzzleTimer.TryRead(normalized, out int secondsRead) ? secondsRead : null);
+                    // 짧은 판에서 틀려 새 글자가 뜨면 남은 5초까지 다시 읽는다(첫 답 마감이 이미 지났어도 곧바로 넣지 않음).
+                    if (puzzleOpen && puzzleArchive.JustRestarted && puzzleClock.Short)
+                    {
+                        puzzleClock.NewRound(now);
+                        log.Write($"[{now:hh\\:mm\\:ss}] 허풍선 짧은 판 새 글자 | 남은시간 {(puzzleClock.Current >= 0 ? $"{puzzleClock.Current}초" : "못 읽음")} | 최대 {PuzzleClock.ShortRoundRead.TotalSeconds:0.0}초 읽고 넣습니다.");
+                    }
+                    int puzzleSecondsLeft = puzzleClock.Current;
+                    bool puzzleTimeUrgent = puzzleOpen && puzzleClock.Urgent(now);
+                    if (puzzleClock.JustStarted)
+                    {
+                        log.Write($"[{now:hh\\:mm\\:ss}] 허풍선 남은시간 {puzzleClock.First}초"
+                            + (puzzleClock.Short ? $" | 짧은 판(평소 60초). 확정이 안 나도 {PuzzleClock.ShortFirstRead.TotalSeconds:0.0}초 뒤 읽은 만큼 넣고, 틀리면 새 글자를 {PuzzleClock.ShortRoundRead.TotalSeconds:0.0}초 읽고 다시 넣습니다." : ""));
+                    }
+                    // 남은시간 0초인 판이 10초 넘게 그대로면 게임이 멈춘 것이다(접속 끊김 등). 더 넣지 않고 멈춰 알린다.
+                    if (puzzleOpen && puzzleClock.Frozen(now))
+                    {
+                        input?.ReleaseAll();
+                        hotkey.ForcePause();
+                        autoPaused = true;
+                        disconnectPaused = true;
+                        puzzleClock.Reset();
+                        log.Write($"[{now:hh\\:mm\\:ss}] [자동 일시정지] 허풍선 남은시간 0초인 판이 10초 넘게 그대로입니다(게임이 멈췄거나 접속이 끊김). 화면을 확인한 뒤 F11로 재개하세요.");
+                        try
+                        {
+                            string? closedRecord = puzzleArchive.FinishNow();
+                            if (closedRecord is { Length: > 0 })
+                                log.Write($"[{now:hh\\:mm\\:ss}] 멈춘 판의 허풍선 기록을 마감했습니다. {closedRecord}");
+                        }
+                        catch (Exception finishError)
+                        {
+                            log.Write($"[{now:hh\\:mm\\:ss}] 허풍선 기록 마감 오류: {finishError.Message}");
+                        }
+                        puzzleEpisodeStart = TimeSpan.MinValue;
+                        AlertSound.Play();
+                        Thread.Sleep(100);
+                        continue;
+                    }
                     if (puzzleRecord is { Length: > 0 })
                         log.Write($"[{now:hh\\:mm\\:ss}] {puzzleRecord}");
                     if (puzzleArchive.JustOpened || puzzleArchive.JustRestarted)
@@ -952,6 +1108,19 @@ static class LiveRunner
                     {
                         log.Write($"[{now:hh\\:mm\\:ss}] 허풍선 1회차 감지. 글자가 안정되면 바로 입력합니다.");
                         AlertSound.Play();
+                        if (puzzleGuard.NoteOpening(now))
+                        {
+                            if (PuzzleGuard.Enabled)
+                            {
+                                log.Write($"[{now:hh\\:mm\\:ss}] [허풍선 경계] 10분 안에 허풍선이 {puzzleGuard.Count}번 떴습니다({puzzleGuard.Describe(now)}). 이 판을 끝까지 처리한 뒤 국내성비서로 국내성에 가서 멈춥니다.");
+                                puzzleGuardPending = true;
+                            }
+                            else
+                            {
+                                log.Write($"[{now:hh\\:mm\\:ss}] [허풍선 빈도] 10분 안에 허풍선이 {puzzleGuard.Count}번 떴습니다({puzzleGuard.Describe(now)}). 경계 규칙이 꺼져 있어 피신하지 않고 계속합니다(데이터 수집 중).");
+                            }
+                            puzzleGuard.Clear();
+                        }
                     }
                     else if (puzzleArchive.JustRestarted)
                     {
@@ -970,20 +1139,38 @@ static class LiveRunner
                         puzzleOcrErrorLogged = false;
                     }
 
-                    // 허풍선 판이 떠 있는 동안은 판을 먼저 처리한다(이 검사가 판 도중에 잘못 걸려 멈추면 시간 초과가 된다).
-                    if (!squirrelOpen && !puzzleOpen && hud.HasSystemConfirmDialog(normalized))
+                    // 허풍선 판이 떠 있어도 본다. 12/7 01:27: 허풍선 시간이 다 되자 서버 연결이 끊겨 판 위에 확인 창이 떴는데
+                    // 판이 멈춘 채 화면에 남아 이 검사를 건너뛰었고, 5시간 동안 멈춘 판에 '가가가가가가'를 넣었다(입력칸 0칸, 기록 영상 11GB).
+                    // 판이 떠 있을 때는 잘못 걸려 멈추면 시간 초과가 되므로 1.5초 동안 계속 보여야 멈춘다.
+                    TimeSpan confirmHold = puzzleOpen || squirrelOpen ? TimeSpan.FromMilliseconds(1500) : TimeSpan.FromMilliseconds(700);
+                    if (hud.HasSystemConfirmDialog(normalized))
                     {
                         if (systemConfirmSince == TimeSpan.MinValue)
                         {
                             systemConfirmSince = now;
                         }
-                        else if (now - systemConfirmSince >= TimeSpan.FromMilliseconds(700))
+                        else if (now - systemConfirmSince >= confirmHold)
                         {
                             input.ReleaseAll();
                             hotkey.ForcePause();
                             autoPaused = true;
+                            disconnectPaused = true;
                             systemConfirmSince = TimeSpan.MinValue;
-                            log.Write($"[{now:hh\\:mm\\:ss}] [자동 일시정지] 서버 연결 확인 창이 떠 있습니다. 직접 고른 뒤 F11로 재개하세요.");
+                            log.Write($"[{now:hh\\:mm\\:ss}] [자동 일시정지] 서버 연결 확인 창이 떠 있습니다{(puzzleOpen ? "(허풍선 판 위)" : squirrelOpen ? "(다람쥐 판 위)" : "")}. 판이 남아 있어도 자동 재개하지 않습니다. 직접 고른 뒤 F11로 재개하세요.");
+                            if (puzzleOpen)
+                            {
+                                try
+                                {
+                                    string? closedRecord = puzzleArchive.FinishNow();
+                                    if (closedRecord is { Length: > 0 })
+                                        log.Write($"[{now:hh\\:mm\\:ss}] 접속이 끊겨 허풍선 기록을 마감했습니다. {closedRecord}");
+                                }
+                                catch (Exception finishError)
+                                {
+                                    log.Write($"[{now:hh\\:mm\\:ss}] 허풍선 기록 마감 오류: {finishError.Message}");
+                                }
+                                puzzleEpisodeStart = TimeSpan.MinValue;
+                            }
                             AlertSound.Play();
                             Thread.Sleep(100);
                             continue;
@@ -1182,8 +1369,21 @@ static class LiveRunner
                         && y is <= 20
                         && hud.LastDiagnostic.StartsWith("제목:", StringComparison.Ordinal)
                         && !hud.LastDiagnostic.StartsWith("제목:-", StringComparison.Ordinal);
+                    // 미니게임이 다 끝난 뒤에만 국내성으로 간다(판 도중에 멈추거나 자리를 뜨지 않는다).
+                    bool minigameBusy = puzzleOpen || puzzleArchive.Capturing || squirrelOpen;
+                    if (puzzleGuardPending && !minigameBusy)
+                    {
+                        puzzleGuardPending = false;
+                        if (!pilot.Retreating)
+                        {
+                            pilot.RequestRetreat();
+                            puzzleGuardStartedAt = now;
+                            log.Write($"[{now:hh\\:mm\\:ss}] [허풍선 경계] 국내성비서를 사용합니다.");
+                            AlertSound.PlayPing();
+                        }
+                    }
                     (int X, int Y)? guknaeSecretary = null;
-                    if (counter.NeedsBricks && screen.TryFindGuknaeSecretary(normalized, out int secretaryX, out int secretaryY))
+                    if ((counter.NeedsBricks || pilot.Retreating) && screen.TryFindGuknaeSecretary(normalized, out int secretaryX, out int secretaryY))
                         guknaeSecretary = (secretaryX, secretaryY);
                     var view = new FieldView(
                         map,
@@ -1203,6 +1403,21 @@ static class LiveRunner
                         GuknaeSecretaryAt: guknaeSecretary);
 
                     FieldCommand command = pilot.Decide(view);
+                    if (pilot.Retreating && !puzzleGuardPaused && !minigameBusy
+                        && (pilot.RetreatArrived || now - puzzleGuardStartedAt >= TimeSpan.FromSeconds(60)))
+                    {
+                        input?.ReleaseAll();
+                        hotkey.ForcePause();
+                        autoPaused = true;
+                        puzzleGuardPaused = true;
+                        puzzleGuardAlarmAt = clock.Elapsed;
+                        puzzleGuardAlarms = 1;
+                        log.Write(pilot.RetreatArrived
+                            ? $"[{now:hh\\:mm\\:ss}] [일시정지] [허풍선 경계] 국내성에 도착해 멈췄습니다. 확인 뒤 F11로 다시 켜면 만리장성으로 돌아갑니다."
+                            : $"[{now:hh\\:mm\\:ss}] [일시정지] [허풍선 경계] 60초 안에 국내성에 도착하지 못해 그 자리에서 멈췄습니다(국내성비서 확인 필요). F11로 다시 켜세요.");
+                        AlertSound.Play();
+                        continue;
+                    }
                     // 미니게임이 떠 있는 동안은 구매 멈춤을 미룬다(멈추면 자동 재개와 번갈아 판을 처리하지 못한다).
                     if (pilot.PurchaseNeedsUser && !puzzleOpen && !puzzleArchive.Capturing && !squirrelOpen)
                     {
@@ -1361,11 +1576,21 @@ static class LiveRunner
                     bool episodeForce = puzzleOpen && episodeAge >= PuzzleEpisodeForce;
                     bool roundLate = puzzleAge >= PuzzleDeadline
                         || (episodeAge >= PuzzleEpisodeSoft && puzzleAge >= TimeSpan.FromSeconds(4))
-                        || episodeForce;
-                    // 수리 창이 판을 막고 있어도 판 46초가 넘으면 그대로 넣는다(입력칸은 수리 창 아래쪽에 있다).
-                    bool puzzleBlocked = repairBlocksPuzzle && !episodeForce;
+                        || episodeForce
+                        || puzzleTimeUrgent;
+                    // 수리 창이 판을 막고 있어도 판 46초가 넘었거나 남은시간이 마감이면 그대로 넣는다(입력칸은 수리 창 아래쪽에 있다).
+                    bool puzzleBlocked = repairBlocksPuzzle && !episodeForce && !puzzleTimeUrgent;
                     int puzzleTries = episodeAge >= PuzzleEpisodeOneTry ? 1 : episodeAge >= PuzzleEpisodeForce ? 2 : 3;
-                    string lateLabel = puzzleAge >= PuzzleDeadline
+                    // 남은시간이 짧으면 한 번에 넣는다(한 번 더 치는 데 약 5초).
+                    if (puzzleTimeUrgent || (puzzleSecondsLeft >= 0 && puzzleSecondsLeft <= PuzzleClock.SubmitSecondsLeft))
+                        puzzleTries = 1;
+                    else if (puzzleClock.Short)
+                        puzzleTries = puzzleSecondsLeft >= 12 ? Math.Min(puzzleTries, 2) : 1;
+                    else if (puzzleSecondsLeft >= 0 && puzzleSecondsLeft <= 12)
+                        puzzleTries = Math.Min(puzzleTries, 2);
+                    string lateLabel = puzzleTimeUrgent
+                        ? (puzzleSecondsLeft >= 0 ? $"남은시간 {puzzleSecondsLeft}초 마감" : $"{puzzleClock.First}초 판 마감")
+                        : puzzleAge >= PuzzleDeadline
                         ? $"{PuzzleDeadline.TotalSeconds:0}초 마감"
                         : $"판 {episodeAge.TotalSeconds:0}초 비상 마감";
                     if (input is not null && puzzleOpen && !puzzleBlocked && puzzleArchive.CanAutoType)
@@ -1378,6 +1603,11 @@ static class LiveRunner
                         }
                         else if (roundLate)
                         {
+                            // 이 회차 합성 판독이 뒤에서 돌고 있으면 잠깐 기다려 결과를 쓴다(12/9 20:09 판 2회차는 0.3초 차이로 맞는 판독을 버렸다).
+                            // 합성이 아직 하나도 없으면 0.9초, 있으면 0.5초까지. 남은시간이 3초 이하면 0.4초까지만.
+                            double waitLimit = puzzleSecondsLeft is >= 0 and <= PuzzleClock.ShortSubmitSecondsLeft ? 0.4 : puzzles.HasComposite ? 0.5 : 0.9;
+                            if (puzzles.WaitBackground(TimeSpan.FromSeconds(waitLimit), out double waited))
+                                log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] 허풍선 마감 때 돌던 합성 판독을 {waited:0.00}초 기다려 받았습니다.");
                             if (puzzles.TryCurrentAnswer(now, out string current, out string currentDetail))
                             {
                                 puzzleAnswer = current;
@@ -1403,8 +1633,10 @@ static class LiveRunner
                         if (!focused && !options.DryRun)
                             log.Write($"[{now:hh\\:mm\\:ss}] 허풍선 게임 창이 앞에 없어 창을 앞으로 가져와 넣습니다.");
                         log.Write($"[{now:hh\\:mm\\:ss}] 허풍선 {puzzleArchive.EpisodeAttempt}회차 {puzzleKind} {puzzleAnswer} | 판독 {puzzleAge.TotalSeconds:0.0}초 | 판 {episodeAge.TotalSeconds:0}초 | {puzzleDetail}");
+                        // 방금 화면에서 입력칸이 비어 있으면 넣기 전에 백스페이스를 보내지 않는다(제출 시간 줄이기).
+                        input.PuzzleFieldKnownEmpty = PuzzleField.CountCells(normalized) == 0;
                         PuzzleSend sent = SendPuzzleAnswer(puzzleAnswer, 0, out string sendNote, out PuzzleAfterOk sentAfter, puzzleTries);
-                        log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] 허풍선 {sendNote}");
+                        log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] 허풍선 {sendNote} | 걸린 시간(초) {sendTiming.Trim()}");
                         puzzleArchive.NoteAutoTyped(puzzleAnswer, $"{sent} | {sendNote} | {puzzleDetail}");
                         puzzleDeliverAnswer = puzzleAnswer;
                         puzzleDeliverAt = clock.Elapsed;
@@ -1412,7 +1644,7 @@ static class LiveRunner
                         puzzleDeliverSends = 1;
                         puzzleDeliverResult = sent;
                         if (sentAfter == PuzzleAfterOk.Cleared || sent == PuzzleSend.Retried)
-                            puzzleRestartCheckAt = clock.Elapsed + TimeSpan.FromSeconds(2.5);
+                            puzzleRestartCheckAt = clock.Elapsed + TimeSpan.FromSeconds(puzzleClock.Short ? 1.2 : 2.5);
                     }
                     else if (!puzzleOpen)
                     {
@@ -1457,7 +1689,7 @@ static class LiveRunner
                         puzzleDeliverSends++;
                         puzzleDeliverResult = resent;
                         if (resentAfter == PuzzleAfterOk.Cleared || resent == PuzzleSend.Retried)
-                            puzzleRestartCheckAt = clock.Elapsed + TimeSpan.FromSeconds(2.5);
+                            puzzleRestartCheckAt = clock.Elapsed + TimeSpan.FromSeconds(puzzleClock.Short ? 1.2 : 2.5);
                     }
 
                     bool shouldLog = command.Reason != lastReason

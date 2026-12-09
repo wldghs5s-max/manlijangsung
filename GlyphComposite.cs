@@ -138,7 +138,7 @@ sealed class GlyphComposite
         }
     }
 
-    // 판독에 넘길 그림 아홉 장. 흰 바탕 검은 글씨, 3배 확대, 사방 24픽셀 흰 테두리(기존 한 장 판독과 같은 배치).
+    // 판독에 넘길 그림 열한 장(아홉 장 + 둥근 그림 두 장). 흰 바탕 검은 글씨, 3배 확대, 사방 24픽셀 흰 테두리(기존 한 장 판독과 같은 배치).
     public List<Mat> Variants() =>
     [
         Binary(red, 0.25),
@@ -149,8 +149,13 @@ sealed class GlyphComposite
         Binary(opened, 0.20),
         Binary(opened, 0.30),
         Binary(solid, 0.20),
-        Binary(solid, 0.30)
+        Binary(solid, 0.30),
+        Rounded(red, 0.30, 3),
+        Rounded(red, 0.35, 4)
     ];
+
+    // 앞 아홉 장이 일반 표(9표 만점), 뒤 둥근 그림 두 장은 ㅇ/ㅁ 가리기에만 쓴다.
+    public const int FirstRoundedVariant = 9;
 
     public static string VariantName(int index) => index switch
     {
@@ -162,7 +167,9 @@ sealed class GlyphComposite
         5 => "열기20",
         6 => "열기30",
         7 => "속찬20",
-        _ => "속찬30"
+        8 => "속찬30",
+        9 => "둥근30",
+        _ => "둥근35"
     };
 
     private Mat Binary(int[] counts, double threshold)
@@ -171,6 +178,28 @@ sealed class GlyphComposite
         for (int i = 0; i < counts.Length; i++)
             image[i] = (double)counts[i] / Frames >= threshold ? (byte)0 : (byte)255;
         return Finish(image, InterpolationFlags.Nearest);
+    }
+
+    // 12/9 01:34 판: 이 글꼴의 ㅇ은 모서리를 깎은 팔각형이라 판독기가 '옥'을 '목'으로 읽었다.
+    // 3배 확대한 흑백 그림을 가우스 흐림(시그마 3~4픽셀) 뒤 다시 반으로 끊으면 모서리가 둥글어져 ㅇ으로 읽힌다.
+    // 저장 영상 15회차 실험(Vision): 흐림 없는 30% 44칸, 흐림 3 → 45칸 / 35% 흐림 없음 37칸, 흐림 4 → 47칸(72칸 중).
+    // 01:34 3회차 '옥'은 흐림 그림 여섯 장 중 여섯 장이 맞게 읽었다(흐림 없는 그림은 세 장 모두 '목').
+    private Mat Rounded(int[] counts, double threshold, double sigma)
+    {
+        var image = new byte[counts.Length];
+        for (int i = 0; i < counts.Length; i++)
+            image[i] = (double)counts[i] / Frames >= threshold ? (byte)0 : (byte)255;
+        using var small = new Mat(height, width, MatType.CV_8UC1);
+        Marshal.Copy(image, 0, small.Data, image.Length);
+        using var large = new Mat();
+        Cv2.Resize(small, large, new Size(width * Scale, height * Scale), 0, 0, InterpolationFlags.Nearest);
+        using var blurred = new Mat();
+        Cv2.GaussianBlur(large, blurred, new Size(0, 0), sigma);
+        using var cut = new Mat();
+        Cv2.Threshold(blurred, cut, 127, 255, ThresholdTypes.Binary);
+        var bordered = new Mat();
+        Cv2.CopyMakeBorder(cut, bordered, Border, Border, Border, Border, BorderTypes.Constant, Scalar.All(255));
+        return bordered;
     }
 
     private Mat Gray(int[] counts, double gain)

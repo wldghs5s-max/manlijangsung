@@ -18,7 +18,7 @@ sealed class CharacterPuzzleReader : IDisposable
     private const double CompositeStrongScore = 6;
     private const double CompositeStrongGap = 3;
     private static readonly TimeSpan InkGap = TimeSpan.FromMilliseconds(100);
-    private const double FailSuffixThreshold = 0.90;
+    private const double FailSuffixThreshold = 0.85; // 12px 밀린 위치에서는 0.88로 나온다(12/8 22:40 판).
     private const double FailDigitThreshold = 0.75;
     private const int FailDigitConfirmations = 3;
     private const double SquareCornerRatio = 1.15;
@@ -29,10 +29,15 @@ sealed class CharacterPuzzleReader : IDisposable
     private static readonly TimeSpan CloseGap = TimeSpan.FromMilliseconds(1200);
     private static readonly Rect PromptArea = new(499, 842, 450, 46);
     private static readonly Rect GlyphArea = new(352, 870, 382, 92);
-    private static readonly Rect FailWatchArea = new(900, 870, 70, 40);
-    private static readonly Rect FailSuffixWindow = new(21, 5, 32, 30);
-    private static readonly Rect FailDigitWindow = new(5, 5, 24, 30);
-    private static readonly Rect FailDigitCrop = new(8, 8, 18, 24);
+    // "실패 횟수 N/3 남은시간 M초" 줄은 오른쪽 정렬이다. 남은시간이 10초에서 9초로 한 자리가 되면
+    // 줄 전체가 오른쪽으로 약 12px 밀린다(12/8 22:40 판). 그래서 /3 자리를 오른쪽으로 13px 더 찾고,
+    // 숫자는 찾은 /3 위치를 기준으로 자르고 비교한다.
+    private static readonly Rect FailWatchArea = new(900, 870, 83, 40);
+    private static readonly Rect FailSuffixWindow = new(21, 5, 45, 30);
+    private const int FailDigitOffsetX = -16;
+    private const int FailDigitWidth = 18;
+    private const int FailDigitHeight = 24;
+    private const int FailDigitSlack = 3;
     private static readonly double[] SlotX = [0.078, 0.205, 0.328, 0.455, 0.582, 0.735];
 
     private readonly Mat prompt;
@@ -42,6 +47,7 @@ sealed class CharacterPuzzleReader : IDisposable
     private readonly string glyphPath;
     private readonly string compositePath;
     private readonly GlyphComposite ink = new(GlyphArea.Width, GlyphArea.Height);
+    private readonly ConsonantShape shape = new();
     private Mat? failDigit;
     private Mat? lastGlyph;
     private Mat? previousGlyphGray;
@@ -65,6 +71,7 @@ sealed class CharacterPuzzleReader : IDisposable
     private string compositeNote = "";
     private int compositeReads;
     private Dictionary<char, double>[] compositeTally = NewTally();
+    private Dictionary<char, int>[] roundTally = NewRoundTally();
 
     public CharacterPuzzleReader(string fileName)
     {
@@ -183,6 +190,7 @@ sealed class CharacterPuzzleReader : IDisposable
     {
         if (frame.Width != 1920 || frame.Height != 1080)
             return;
+        CollectBackgroundRead();
 
         bool visible = PanelScore(frame) >= PanelThreshold;
         if (visible)
@@ -227,6 +235,14 @@ sealed class CharacterPuzzleReader : IDisposable
 
     public void Dispose()
     {
+        try
+        {
+            pendingRead?.Wait(TimeSpan.FromSeconds(5));
+        }
+        catch
+        {
+        }
+        backgroundSession?.Dispose();
         session?.Dispose();
         lastGlyph?.Dispose();
         previousGlyphGray?.Dispose();
@@ -248,11 +264,14 @@ sealed class CharacterPuzzleReader : IDisposable
         samples = 0;
         lastInk = time - InkGap;
         ink.Clear();
+        shape.Clear();
+        backgroundInkAt = 0;
         compositeAnswer = null;
         compositeCommit = null;
         compositeNote = "";
         compositeReads = 0;
         compositeTally = NewTally();
+        roundTally = NewRoundTally();
         slots = NewSlots();
         settledRun = 0;
         lastGlyph?.Dispose();
@@ -284,7 +303,19 @@ sealed class CharacterPuzzleReader : IDisposable
     {
         using var region = new Mat(frame, FailWatchArea);
         Cv2.CvtColor(region, gray, ColorConversionCodes.BGR2GRAY);
-        if (Match(gray, failSuffix, FailSuffixWindow) < FailSuffixThreshold)
+        if (Match(gray, failSuffix, FailSuffixWindow, out Point suffixAt) < FailSuffixThreshold)
+        {
+            failMismatches = 0;
+            return DigitWatch.Ignore;
+        }
+
+        // 숫자는 /3 바로 왼쪽에 있다. 원래 위치는 /3가 (24,8)일 때 (8,8)이었다.
+        int digitX = suffixAt.X + FailDigitOffsetX;
+        int digitY = suffixAt.Y;
+        var digitCrop = new Rect(digitX, digitY, FailDigitWidth, FailDigitHeight);
+        var digitWindow = new Rect(digitX - FailDigitSlack, digitY - FailDigitSlack,
+            FailDigitWidth + FailDigitSlack * 2, FailDigitHeight + FailDigitSlack * 2);
+        if (digitWindow.X < 0 || digitWindow.Y < 0 || digitWindow.Right > gray.Width || digitWindow.Bottom > gray.Height)
         {
             failMismatches = 0;
             return DigitWatch.Ignore;
@@ -292,13 +323,13 @@ sealed class CharacterPuzzleReader : IDisposable
 
         if (failDigit is null)
         {
-            using var crop = new Mat(gray, FailDigitCrop);
+            using var crop = new Mat(gray, digitCrop);
             failDigit = crop.Clone();
             failMismatches = 0;
             return DigitWatch.Stable;
         }
 
-        if (Match(gray, failDigit, FailDigitWindow) >= FailDigitThreshold)
+        if (Match(gray, failDigit, digitWindow, out _) >= FailDigitThreshold)
         {
             failMismatches = 0;
             return DigitWatch.Stable;
@@ -315,11 +346,12 @@ sealed class CharacterPuzzleReader : IDisposable
         failMismatches = 0;
     }
 
-    private double Match(Mat image, Mat template, Rect window)
+    private double Match(Mat image, Mat template, Rect window, out Point at)
     {
         using var region = new Mat(image, window);
         Cv2.MatchTemplate(region, template, score, TemplateMatchModes.CCoeffNormed);
-        Cv2.MinMaxLoc(score, out _, out double max, out _, out _);
+        Cv2.MinMaxLoc(score, out _, out double max, out _, out Point loc);
+        at = new Point(window.X + loc.X, window.Y + loc.Y);
         return max;
     }
 
@@ -370,6 +402,17 @@ sealed class CharacterPuzzleReader : IDisposable
     {
         using var raw = new Mat(frame, GlyphArea);
         ink.Add(raw);
+        shape.Add(raw);
+        if (BackgroundComposite)
+        {
+            // 뒤 판독이 쉬고 있고 지난 판독 뒤 새 잉크가 쌓였으면 바로 다음 판독을 건다.
+            if (ink.Frames >= BackgroundCompositeStart && pendingRead is null && ink.Frames - backgroundInkAt >= 2)
+            {
+                backgroundInkAt = ink.Frames;
+                ReadComposite();
+            }
+            return;
+        }
         if (ink.Frames >= CompositeStart && (ink.Frames - CompositeStart) % CompositeEvery == 0)
             ReadComposite();
     }
@@ -380,6 +423,11 @@ sealed class CharacterPuzzleReader : IDisposable
     {
         if (ocrError is not null)
             return;
+        if (BackgroundComposite)
+        {
+            StartBackgroundRead();
+            return;
+        }
         var reads = new List<string>();
         List<Mat> variants = ink.Variants();
         try
@@ -409,7 +457,155 @@ sealed class CharacterPuzzleReader : IDisposable
             foreach (Mat image in variants)
                 image.Dispose();
         }
+        ApplyComposite(reads);
+    }
 
+    // 실전에서는 합성 그림 판독(열한 장, 맥에서 약 0.8초)을 뒤에서 돌린다(12/9 19:30 판).
+    // 앞에서 돌리면 그동안 화면 캡처가 멈춰 1초에 3프레임만 모였고, 15초 판에서 새 글자 읽기에 3초씩 걸려 두 번밖에 못 넣었다.
+    // 그림은 이 스레드에서 만들어 PNG로 바꿔 넘기고, 뒤 스레드는 자기 판독 세션으로 읽기만 한다.
+    // 결과는 다음 Observe에서 이 스레드가 받아 표에 더한다(표·답은 이 스레드에서만 바꾼다). 회차가 바뀌었으면 버린다.
+    // 영상 재생(검증·리허설)은 프레임 시각이 실제 시간이 아니라서 예전처럼 그 자리에서 읽는다.
+    public bool BackgroundComposite { get; set; }
+    public bool HasComposite => compositeAnswer is not null;
+    private Task<(List<string>? Reads, Exception? Error)>? pendingRead;
+    private int pendingAttempt;
+    private int backgroundInkAt;
+    // 뒤 판독은 잉크 6프레임(약 1.2초)부터 건다(12/9 20:09 판: 10프레임부터 걸었더니 2회차 2.5초 마감까지 결과가 안 와
+    // 맞게 읽은 '탄삭현파백도'를 0.3초 차이로 못 쓰고 '가'로 채운 답을 넣었다). 시험용으로 BONGHWANG_BG_START로 바꿀 수 있다.
+    private static readonly int BackgroundCompositeStart =
+        int.TryParse(Environment.GetEnvironmentVariable("BONGHWANG_BG_START"), out int bgStart) && bgStart is >= 3 and <= 20 ? bgStart : 6;
+
+    // 실행을 시작할 때 뒤 판독 세션을 미리 띄워 둔다(첫 판독은 보조 프로그램 시작·글자 인식 준비로 1초 넘게 더 걸렸다).
+    public void WarmUp()
+    {
+        if (!BackgroundComposite || pendingRead is not null || ocrError is not null)
+            return;
+        string folder = Path.GetDirectoryName(compositePath)!;
+        pendingAttempt = -1;
+        pendingRead = Task.Run(() =>
+        {
+            try
+            {
+                using var blank = new Mat(new Size(200, 60), MatType.CV_8UC1, Scalar.White);
+                Cv2.PutText(blank, "A", new Point(80, 45), HersheyFonts.HersheySimplex, 1.2, Scalar.Black, 2);
+                string path = Path.Combine(folder, "composite-bg-warm.png");
+                Cv2.ImWrite(path, blank);
+                backgroundSession ??= OpenSession();
+                _ = backgroundSession.Read(path).ToList();
+                return ((List<string>?)null, (Exception?)null);
+            }
+            catch (Exception error)
+            {
+                try
+                {
+                    backgroundSession?.Dispose();
+                }
+                catch
+                {
+                }
+                backgroundSession = null;
+                return ((List<string>?)null, error);
+            }
+        });
+    }
+
+    // 마감이 됐는데 이 회차의 뒤 판독이 돌고 있으면 최대 max만큼 기다려 결과를 표에 넣는다. 기다려서 받았으면 true.
+    public bool WaitBackground(TimeSpan max, out double waitedSeconds)
+    {
+        waitedSeconds = 0;
+        if (pendingRead is null || pendingAttempt != attempt || !open)
+            return false;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            pendingRead.Wait(max);
+        }
+        catch
+        {
+        }
+        waitedSeconds = watch.Elapsed.TotalSeconds;
+        bool done = pendingRead.IsCompleted;
+        CollectBackgroundRead();
+        return done;
+    }
+    private IGlyphSession? backgroundSession;
+
+    private void StartBackgroundRead()
+    {
+        if (pendingRead is not null)
+            return;
+        var pngs = new List<(byte[] Png, int Width)>();
+        List<Mat> variants = ink.Variants();
+        try
+        {
+            foreach (Mat image in variants)
+            {
+                if (!Cv2.ImEncode(".png", image, out byte[] png) || png.Length < 32)
+                    return;
+                pngs.Add((png, image.Width));
+            }
+        }
+        finally
+        {
+            foreach (Mat image in variants)
+                image.Dispose();
+        }
+        pendingAttempt = attempt;
+        string folder = Path.GetDirectoryName(compositePath)!;
+        pendingRead = Task.Run(() =>
+        {
+            var reads = new List<string>();
+            try
+            {
+                for (int i = 0; i < pngs.Count; i++)
+                {
+                    string path = Path.Combine(folder, $"composite-bg-{i}.png");
+                    File.WriteAllBytes(path, pngs[i].Png);
+                    backgroundSession ??= OpenSession();
+                    reads.Add(SlotsOf(backgroundSession.Read(path), pngs[i].Width));
+                }
+                return ((List<string>?)reads, (Exception?)null);
+            }
+            catch (Exception error)
+            {
+                if (error is not GlyphReadRejected)
+                {
+                    try
+                    {
+                        backgroundSession?.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                    backgroundSession = null;
+                }
+                return (null, error);
+            }
+        });
+    }
+
+    // 뒤에서 끝난 합성 판독을 받아 표에 더한다. 이 회차 것이 아니면 버린다.
+    private void CollectBackgroundRead()
+    {
+        if (pendingRead is null || !pendingRead.IsCompleted)
+            return;
+        (List<string>? reads, Exception? error) = pendingRead.Result;
+        pendingRead = null;
+        if (!open || pendingAttempt != attempt)
+            return;
+        if (error is not null)
+        {
+            readFailures++;
+            if (readFailures >= 5 && error is InvalidOperationException or FileNotFoundException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or TimeoutException)
+                ocrError = error.Message;
+            return;
+        }
+        if (reads is not null)
+            ApplyComposite(reads);
+    }
+
+    private void ApplyComposite(List<string> reads)
+    {
         // 12/6 04:42 계정 잠김 뒤 저장 영상 21판(정답 확인)으로 고른 방식:
         // 마지막 합성 한 번만 쓰면 판독마다 상/장, 슴/습처럼 오락가락해서 그 순간 값으로 틀렸다(04:42 1·3회차).
         // 그래서 이 회차의 합성 판독을 전부 자리별로 쌓는다. 한 번 판독(그림 아홉 장)이 자리마다 아홉 표를 내고,
@@ -418,10 +614,17 @@ sealed class CharacterPuzzleReader : IDisposable
         compositeReads++;
         for (int slot = 0; slot < 6; slot++)
         {
-            foreach (string read in reads)
+            for (int index = 0; index < reads.Count; index++)
             {
+                string read = reads[index];
                 if (!IsSyllable(read[slot]))
                     continue;
+                // 둥근 그림 두 장은 ㅇ/ㅁ 가리기에만 쓴다(일반 표에 넣으면 22:40 2회차 뒤집히는 글자 '구'가 '수'로 넘어갔다).
+                if (index >= GlyphComposite.FirstRoundedVariant)
+                {
+                    roundTally[slot][read[slot]] = roundTally[slot].GetValueOrDefault(read[slot]) + 1;
+                    continue;
+                }
                 compositeTally[slot].TryGetValue(read[slot], out double sum);
                 compositeTally[slot][read[slot]] = sum + 1;
             }
@@ -430,6 +633,7 @@ sealed class CharacterPuzzleReader : IDisposable
         string old = OldAnswer();
         var answer = new char[6];
         var votes = new string[6];
+        var shapeNotes = new List<string>();
         bool strong = true;
         for (int slot = 0; slot < 6; slot++)
         {
@@ -464,6 +668,53 @@ sealed class CharacterPuzzleReader : IDisposable
                 second = score.Where(entry => entry.Key != replaced && entry.Key != old[slot])
                     .Select(entry => entry.Value).DefaultIfEmpty(0).Max();
             }
+            // 첫 자음 ㅅ/ㅈ은 모양 표로 다시 본다(ConsonantShape 설명). 바꿀 글자를 이 회차 판독기가 한 번이라도 읽었을 때만 바꾸고,
+            // 두 글자 점수를 합쳐 그 자리 점수로 쓴다(받침 ㅇ/ㅁ 보정과 같은 방식).
+            if (IsSyllable(answer[slot]) && SwapSiotJieut(answer[slot]) is char swapped)
+            {
+                bool beside = VowelBeside(answer[slot]);
+                char? verdict = shape.Verdict(slot, beside, out string shapeNote);
+                char cho = Choseong(answer[slot]) == ChoseongSiot ? 'ㅅ' : 'ㅈ';
+                bool seen = score.ContainsKey(swapped) || old[slot] == swapped;
+                // 판독기가 이 자리를 ㅅ/ㅈ 글자로 충분히 본 때만(두 글자 점수 합 6점 이상). 22:40 2회차 첫 자리는 화면이 '구'인데
+                // 약한 '수'(2.9점)가 뽑힌 상태에서 ㄱ의 가로획을 ㅈ 표로 세어 '주'로 바꿨다.
+                bool family = score.GetValueOrDefault(answer[slot]) + score.GetValueOrDefault(swapped) >= CompositeStrongScore;
+                if (verdict is char want && want != cho && seen && family)
+                {
+                    char replaced = answer[slot];
+                    double pair = score.GetValueOrDefault(replaced) + score.GetValueOrDefault(swapped);
+                    answer[slot] = swapped;
+                    best = pair;
+                    second = score.Where(entry => entry.Key != replaced && entry.Key != swapped)
+                        .Select(entry => entry.Value).DefaultIfEmpty(0).Max();
+                    shapeNotes.Add($"자리{slot + 1} {replaced}→{swapped} 모양 {shapeNote}");
+                }
+                else if (verdict is not null || shapeNote != "ㅅ0/ㅈ0")
+                {
+                    shapeNotes.Add($"자리{slot + 1} {answer[slot]} 모양 {shapeNote}{(verdict is null ? " 보류" : verdict == cho ? " 일치" : " 판독기 표가 약해 유지")}");
+                }
+            }
+            // 첫 자음 ㅇ/ㅁ만 다른 두 글자가 함께 읽혔으면 둥근 그림 두 장의 표로 정한다(GlyphComposite.Rounded 설명).
+            // 저장 영상에서 둥근 그림은 진짜 ㅁ(마·면·명)을 ㅇ으로 바꾼 적이 없고 옥·궁·남을 바로잡았다.
+            if (IsSyllable(answer[slot]))
+            {
+                foreach (char other in IeungMieumSwaps(answer[slot]))
+                {
+                    if (!score.ContainsKey(other) && old[slot] != other)
+                        continue;
+                    int keep = roundTally[slot].GetValueOrDefault(answer[slot]);
+                    int take = roundTally[slot].GetValueOrDefault(other);
+                    if (take < 2 || take <= 2 * keep)
+                        continue;
+                    char replaced = answer[slot];
+                    best = score.GetValueOrDefault(replaced) + score.GetValueOrDefault(other);
+                    answer[slot] = other;
+                    second = score.Where(entry => entry.Key != replaced && entry.Key != other)
+                        .Select(entry => entry.Value).DefaultIfEmpty(0).Max();
+                    shapeNotes.Add($"자리{slot + 1} {replaced}→{other} 둥근그림 {take}:{keep}");
+                    break;
+                }
+            }
             votes[slot] = best.ToString("0.0", CultureInfo.InvariantCulture);
             if (best < CompositeStrongScore || best - second < CompositeStrongGap)
                 strong = false;
@@ -476,7 +727,8 @@ sealed class CharacterPuzzleReader : IDisposable
         if (compositeCommit is null && strong && complete && previous == current)
             compositeCommit = current;
         string state = compositeCommit is not null ? "확정" : strong ? "강함" : "약함";
-        compositeNote = $"합성 {current} {state} 점수 {string.Join("/", votes)} (누적 {compositeReads}번) | 합성판독 {string.Join(" ", reads)} | 잉크 {ink.Frames}프레임";
+        compositeNote = $"합성 {current} {state} 점수 {string.Join("/", votes)} (누적 {compositeReads}번) | 합성판독 {string.Join(" ", reads)} | 잉크 {ink.Frames}프레임"
+            + (shapeNotes.Count > 0 ? " | 모양 " + string.Join(", ", shapeNotes) : "");
     }
 
     private bool JongCorrected(int slot)
@@ -494,6 +746,48 @@ sealed class CharacterPuzzleReader : IDisposable
         int ja = ia % 28;
         int jb = ib % 28;
         return (ja == JongseongIeung && jb == JongseongMieum) || (ja == JongseongMieum && jb == JongseongIeung);
+    }
+
+    private const int ChoseongSiot = 9;
+    private const int ChoseongJieut = 12;
+
+    private static int Choseong(char ch) => (ch - 0xAC00) / 588;
+
+    // 첫 자음이 ㅅ이면 ㅈ으로, ㅈ이면 ㅅ으로 바꾼 글자. 둘 다 아니면 null.
+    private static char? SwapSiotJieut(char ch)
+    {
+        int code = ch - 0xAC00;
+        int cho = code / 588;
+        int rest = code % 588;
+        if (cho == ChoseongSiot)
+            return (char)(0xAC00 + (ChoseongJieut * 588) + rest);
+        if (cho == ChoseongJieut)
+            return (char)(0xAC00 + (ChoseongSiot * 588) + rest);
+        return null;
+    }
+
+    // 모음이 자음 오른쪽에 붙는 글자(ㅏㅐㅑㅒㅓㅔㅕㅖㅣ). 나머지(ㅗㅜㅡ와 겹모음)는 자음이 위에 있다.
+    private static bool VowelBeside(char ch)
+    {
+        int jung = (ch - 0xAC00) % 588 / 28;
+        return jung <= 7 || jung == 20;
+    }
+
+    private static Dictionary<char, int>[] NewRoundTally() =>
+        Enumerable.Range(0, 6).Select(_ => new Dictionary<char, int>()).ToArray();
+
+    // 첫 자음 ㅇ↔ㅁ을 바꾼 글자. 받침은 넣지 않는다: 작은 받침 ㅁ은 흐림으로 모서리가 둥글어져
+    // 공개 영상2의 '람'을 둥근 그림이 '랑'으로 읽었다(받침은 기존 모서리 비율 보정이 맡는다).
+    private static IEnumerable<char> IeungMieumSwaps(char ch)
+    {
+        int code = ch - 0xAC00;
+        int cho = code / 588;
+        int jung = code % 588 / 28;
+        int jong = code % 28;
+        const int ChoIeung = 11;
+        const int ChoMieum = 6;
+        if (cho == ChoIeung || cho == ChoMieum)
+            yield return (char)(0xAC00 + ((cho == ChoIeung ? ChoMieum : ChoIeung) * 588) + (jung * 28) + jong);
     }
 
     private static Dictionary<char, double>[] NewTally() =>
