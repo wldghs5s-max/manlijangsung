@@ -51,9 +51,25 @@ sealed class HudReader : IDisposable
     public IReadOnlySet<string> SupportedWalls => supportedWalls;
     public string LastDiagnostic { get; private set; } = "";
 
+    // "서버와의 연결이 끊어졌습니다. 재접속을…"과 "서버와 연결 중입니다." 창 둘 다 '서버' 글자로 시작한다(12/8 22:41, 12/9 01:35 같은 글꼴).
+    // 파란 버튼 색만 보던 검사는 푸른 돌바닥 맵(12/9 01:35 만리장성2)에서 창을 놓쳤다.
+    private readonly Mat? serverDialogText;
+    private static readonly Rect ServerDialogSearch = new(600, 400, 700, 300);
+    private const double ServerDialogThreshold = 0.72; // 연결 중 창은 반 픽셀 어긋나 0.84, 재접속 창은 0.99
+
     public HudReader()
     {
         string root = Path.Combine(BundledFiles.TemplateDirectory, "hud");
+        string serverPath = Path.Combine(root, "dialog-server.png");
+        if (File.Exists(serverPath))
+        {
+            serverDialogText = Cv2.ImRead(serverPath, ImreadModes.Grayscale);
+            if (serverDialogText.Empty())
+            {
+                serverDialogText.Dispose();
+                serverDialogText = null;
+            }
+        }
         var loadedTitles = new List<(string Name, Mat Image)>
         {
             LoadTitle(root, "title-guknae.png", WallAtlas.Guknae),
@@ -243,7 +259,22 @@ sealed class HudReader : IDisposable
             }
         }
 
-        return blue is >= 40 and <= 260 && maxY - minY <= 72 && tan >= 40;
+        if (blue is >= 40 and <= 260 && maxY - minY <= 72 && tan >= 40)
+            return true;
+        return HasServerDialogText(frame);
+    }
+
+    public bool HasServerDialogText(Mat frame)
+    {
+        if (serverDialogText is null || frame.Width != 1920 || frame.Height != 1080 || frame.Type() != MatType.CV_8UC3)
+            return false;
+        using var area = new Mat(frame, ServerDialogSearch);
+        using var areaGray = new Mat();
+        using var score = new Mat();
+        Cv2.CvtColor(area, areaGray, ColorConversionCodes.BGR2GRAY);
+        Cv2.MatchTemplate(areaGray, serverDialogText, score, TemplateMatchModes.CCoeffNormed);
+        Cv2.MinMaxLoc(score, out _, out double max, out _, out _);
+        return max >= ServerDialogThreshold;
     }
 
     public bool IsWorldMap(Mat frame)
@@ -312,6 +343,7 @@ sealed class HudReader : IDisposable
 
     public void Dispose()
     {
+        serverDialogText?.Dispose();
         gray.Dispose();
         mask.Dispose();
         digitMask.Dispose();

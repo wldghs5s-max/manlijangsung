@@ -51,6 +51,15 @@ sealed class SquirrelTracker : IDisposable
     private const int DialogTop = 22;
 
     private readonly Mat promptGray;
+    // 도토리 그림(검은 테두리 + 갈색). 모래판(12/9 00:47)에서는 도토리가 흰색으로 깜박이지 않아 흰 점으로 못 찾았다.
+    // 그림은 판마다 같다(눈판 00:27, 모래판 00:47 픽셀이 같음). 바탕은 가리고 도토리 픽셀만 비교한다.
+    private readonly Mat acornTemplate;
+    private readonly Mat acornMask;
+    private readonly Mat acornScore = new();
+    private const double AcornMaxMeanSq = 500; // 채널당 평균 제곱 차이(약 22단계)
+    private double acornX = double.NaN;
+    private int acornHits;
+    private readonly int acornMaskPixels;
     private readonly Mat gray = new();
     private readonly Mat match = new();
     private readonly Mat mask = new();
@@ -183,6 +192,23 @@ sealed class SquirrelTracker : IDisposable
             throw new FileNotFoundException("다람쥐 허풍선 안내 문구 템플릿이 없습니다.", "squirrel-prompt.png");
         promptGray = new Mat();
         Cv2.CvtColor(color, promptGray, ColorConversionCodes.BGR2GRAY);
+
+        acornTemplate = Cv2.ImRead(Path.Combine(BundledFiles.TemplateDirectory, "squirrel-acorn.png"), ImreadModes.Color);
+        if (acornTemplate.Empty())
+            throw new FileNotFoundException("다람쥐 도토리 템플릿이 없습니다.", "squirrel-acorn.png");
+        acornMask = new Mat(acornTemplate.Size(), MatType.CV_8UC3, Scalar.All(0));
+        for (int y = 0; y < acornTemplate.Rows; y++)
+        {
+            for (int x = 0; x < acornTemplate.Cols; x++)
+            {
+                Vec3b p = acornTemplate.At<Vec3b>(y, x);
+                if (p.Item0 + p.Item1 + p.Item2 < 330)
+                {
+                    acornMask.Set(y, x, new Vec3b(255, 255, 255));
+                    acornMaskPixels++;
+                }
+            }
+        }
     }
 
     public bool ShowsPrompt(Mat frame)
@@ -419,6 +445,9 @@ sealed class SquirrelTracker : IDisposable
     public void Dispose()
     {
         promptGray.Dispose();
+        acornTemplate.Dispose();
+        acornMask.Dispose();
+        acornScore.Dispose();
         gray.Dispose();
         match.Dispose();
         mask.Dispose();
@@ -1030,7 +1059,10 @@ sealed class SquirrelTracker : IDisposable
                 best = spot;
         }
         if (best is null)
+        {
+            ObserveBrownAcorn(frame, board, now);
             return;
+        }
         int nearest = -1;
         double nearestDx = double.MaxValue;
         for (int i = 0; i < 4; i++)
@@ -1048,6 +1080,58 @@ sealed class SquirrelTracker : IDisposable
             Trace?.Invoke($"도토리 깜박임 {Seconds(now)} ({best.X:0},{best.Y:0}) -> {nearest + 1}번 자리 ({SlotX(nearest)},{SlotY()})");
         thief = nearest;
         thiefSeenAt = best.LastSeen;
+    }
+
+    // 흰 깜박임을 못 봤을 때: 하늘에 뜬 갈색 도토리 그림을 찾는다. 같은 자리(±8px)에서 두 장 이어 보이면 그 아래 자리를 도토리 다람쥐로 본다.
+    private void ObserveBrownAcorn(Mat frame, Rect board, TimeSpan now)
+    {
+        int bottom = Math.Min(SlotY() - 45, board.Y + board.Height);
+        var sky = new Rect(board.X, board.Y, board.Width, Math.Max(1, bottom - board.Y));
+        if (sky.Width < acornTemplate.Width || sky.Height < acornTemplate.Height)
+        {
+            acornHits = 0;
+            return;
+        }
+        if (!TryFindBrownAcorn(frame, sky, out double x, out double y, out double meanSq))
+        {
+            acornHits = 0;
+            return;
+        }
+        acornHits = !double.IsNaN(acornX) && Math.Abs(acornX - x) <= 8 ? acornHits + 1 : 1;
+        acornX = x;
+        if (acornHits < 2)
+            return;
+        int nearest = -1;
+        double nearestDx = double.MaxValue;
+        for (int i = 0; i < 4; i++)
+        {
+            double dx = Math.Abs(x - SlotX(i));
+            if (dx < nearestDx)
+            {
+                nearestDx = dx;
+                nearest = i;
+            }
+        }
+        if (nearestDx > 80)
+            return;
+        if (thief != nearest)
+            Trace?.Invoke($"도토리 갈색 그림 {Seconds(now)} ({x:0},{y:0}) 차이 {meanSq:0} -> {nearest + 1}번 자리 ({SlotX(nearest)},{SlotY()})");
+        thief = nearest;
+        thiefSeenAt = now;
+    }
+
+    private bool TryFindBrownAcorn(Mat frame, Rect sky, out double x, out double y, out double meanSq)
+    {
+        x = y = meanSq = 0;
+        using var view = new Mat(frame, sky);
+        Cv2.MatchTemplate(view, acornTemplate, acornScore, TemplateMatchModes.SqDiff, acornMask);
+        Cv2.MinMaxLoc(acornScore, out double min, out _, out Point at, out _);
+        meanSq = min / Math.Max(1, acornMaskPixels * 3);
+        if (double.IsNaN(meanSq) || meanSq > AcornMaxMeanSq)
+            return false;
+        x = sky.X + at.X + (acornTemplate.Width / 2.0);
+        y = sky.Y + at.Y + (acornTemplate.Height / 2.0);
+        return true;
     }
 
     // 이 판의 섞임은 언제나 두 마리가 자리를 맞바꾸는 것이다(표본 두 판의 자리 바꿈 열네 번이 모두 그랬다).
@@ -1394,6 +1478,8 @@ sealed class SquirrelTracker : IDisposable
         occludedFrames = 0;
         trackedFrames = 0;
         whiteSpots.Clear();
+        acornX = double.NaN;
+        acornHits = 0;
         Array.Clear(seatMissing);
         moves.Clear();
         ArmTap(false);

@@ -110,6 +110,9 @@ sealed class FieldPilot
     private readonly Dictionary<(string Map, int X, int Y), int> visualWalkableStreak = new();
     private readonly Dictionary<string, TimeSpan> lastVisualClearAt = new();
     private readonly Dictionary<string, TimeSpan> visualSuppressUntil = new();
+    // 금지 구역(성벽 끝·성문 옆)에 들어온 시각. 오래 못 벗어나면 화면이 잡은 벽을 무시하고 빠져나간다.
+    private TimeSpan forbiddenEscapeSince = TimeSpan.MinValue;
+    private static readonly TimeSpan ForbiddenEscapeVisionLimit = TimeSpan.FromSeconds(1.5);
 
     private string? waypointMap;
     private int waypointX;
@@ -143,6 +146,10 @@ sealed class FieldPilot
     private int buyStep;
     private TimeSpan buyStepAt = TimeSpan.MinValue;
     private TimeSpan buyCloseAt = TimeSpan.MinValue;
+    private TimeSpan smithDoorEnterAt = TimeSpan.MinValue;
+    private bool smithBoughtThisVisit;
+    private int smithReentries;
+    private static readonly TimeSpan SmithDoorSettle = TimeSpan.FromSeconds(6);
     private SmithyDialogState lastBuyDialog;
     private int qtyDigitsSent;
     private bool purchaseSubmitted;
@@ -204,6 +211,39 @@ sealed class FieldPilot
     }
 
     public bool IsSupplying => phase != SupplyPhase.Patrol;
+
+    // 허풍선 경계(12/6): 10분 안에 허풍선이 4번 이상 뜨면 실전 루프가 RequestRetreat를 부른다.
+    // 국내성비서로 국내성에 가서 그 자리에 선다(RetreatArrived). 멈춤과 알람은 실전 루프가 한다.
+    // 사용자가 F11로 다시 켜면 ReleaseRetreat: 국내성이면 장안성 비서로 만리장성에 돌아가고, 만리장성이면 순찰을 잇는다.
+    public bool Retreating => phase == SupplyPhase.Retreat;
+    public bool RetreatArrived => phase == SupplyPhase.Retreat && retreatArrived;
+    private bool retreatArrived;
+    private bool retreatReleased;
+
+    public void RequestRetreat()
+    {
+        if (phase == SupplyPhase.Retreat)
+        {
+            retreatReleased = false;
+            return;
+        }
+        phase = SupplyPhase.Retreat;
+        retreatArrived = false;
+        retreatReleased = false;
+        supplyIssued = 0;
+        supplyAt = TimeSpan.MinValue;
+        supplyChoiceRepeats = 0;
+        returnConfirmStep = 0;
+        returnConfirmAt = TimeSpan.MinValue;
+        secretaryUsingMouse = false;
+        secretaryMouseTries = 0;
+    }
+
+    public void ReleaseRetreat()
+    {
+        if (phase == SupplyPhase.Retreat)
+            retreatReleased = true;
+    }
     public bool InBuyPhase => phase == SupplyPhase.Buy;
     public bool PurchaseNeedsUser => buyAborted;
     public int LearnedBlockedCount => blockedTiles.Count + visualBlocked.Count;
@@ -407,6 +447,40 @@ sealed class FieldPilot
     {
         switch (phase)
         {
+            case SupplyPhase.Retreat:
+                if (retreatReleased)
+                {
+                    if (WallAtlas.IsWall(view.Map))
+                    {
+                        phase = SupplyPhase.Patrol;
+                        ResetStuck(view.Now);
+                        return Wait("허풍선 경계 해제: 만리장성에서 순찰을 잇는다");
+                    }
+                    if (view.Map is null)
+                        return Wait("허풍선 경계 해제: 위치 확인 대기");
+                    phase = SupplyPhase.ToJangan;
+                    supplyIssued = 0;
+                    supplyAt = TimeSpan.MinValue;
+                    supplyChoiceRepeats = 0;
+                    returnConfirmStep = 0;
+                    returnConfirmAt = TimeSpan.MinValue;
+                    ResetStuck(view.Now);
+                    return Wait("허풍선 경계 해제: 장안성 비서로 만리장성에 돌아간다");
+                }
+                if (view.Map == WallAtlas.Guknae)
+                {
+                    retreatArrived = true;
+                    return Wait("허풍선 경계: 국내성 도착, 멈춤 대기");
+                }
+                if (view.ReturnConfirmOpen)
+                {
+                    secretaryUsingMouse = false;
+                    secretaryMouseTries = 0;
+                    return DecideReturnConfirm(view.Now);
+                }
+                returnConfirmStep = 0;
+                return DecideGuknaeSecretary(view, "허풍선이 10분 안에 4번 떠 국내성 비서를 연다");
+
             case SupplyPhase.ToGuknae:
                 if (view.Map == WallAtlas.Guknae)
                 {
@@ -471,9 +545,15 @@ sealed class FieldPilot
                     buySubmitAt = TimeSpan.MinValue;
                     buyAborted = false;
                     quantityPromptDirty = false;
+                    smithBoughtThisVisit = false;
                     ResetStuck(view.Now);
                     return Wait("털보네대장간 도착");
                 }
+                // 문으로 들어간 직후에는 지도 이름이 잠시 '국내성'으로 남고 좌표만 대장간 안(5,10)으로 바뀐다.
+                // 그 좌표로 길찾기를 하면 아래 키를 눌러 대장간 밖으로 도로 나간다.
+                if (view.Map == WallAtlas.Guknae && IsSmithyInteriorCoord(view)
+                    && smithDoorEnterAt != TimeSpan.MinValue && view.Now - smithDoorEnterAt < SmithDoorSettle)
+                    return Wait("대장간 입장 화면 전환 대기");
                 if (view.Map != WallAtlas.Guknae || view.X is not int sx || view.Y is not int sy)
                     return Wait("국내성 좌표 대기");
 
@@ -493,14 +573,31 @@ sealed class FieldPilot
             case SupplyPhase.Buy:
                 if (view.Map == WallAtlas.Guknae)
                 {
+                    // 대장간 안 좌표인데 이름만 국내성이면 화면 전환 중이다.
+                    if (IsSmithyInteriorCoord(view))
+                        return Wait("대장간 화면 전환 대기");
+                    if (!smithBoughtThisVisit && view.NeedsBricks)
+                    {
+                        // 벽돌을 사지 못하고 밖으로 나왔다. 장안성으로 가지 말고 문으로 다시 들어간다.
+                        phase = SupplyPhase.WalkSmith;
+                        smithReentries++;
+                        ResetStuck(view.Now);
+                        if (view.X is int gx && view.Y is int gy)
+                            return WalkSmithRoute(gx, gy, view.Now) with { Reason = $"벽돌 없이 대장간 밖으로 나와 다시 들어감({smithReentries}회)" };
+                        return Wait("벽돌 없이 대장간 밖으로 나와 다시 들어감");
+                    }
                     phase = SupplyPhase.ToJangan;
                     supplyIssued = 0;
                     supplyAt = TimeSpan.MinValue;
+                    smithReentries = 0;
                     ResetStuck(view.Now);
                     break;
                 }
                 if (view.Map != WallAtlas.Smith)
                     return Wait("털보네대장간 화면 대기");
+                // 이름은 대장간인데 좌표가 국내성 문 앞이면 이미 밖이다. 이때 상인 자리를 누르면 국내성 NPC를 누른다.
+                if (view.X is int && view.Y is int && !IsSmithyInteriorCoord(view))
+                    return Wait("대장간 좌표 확인 대기");
                 return DecideSmithyBuy(view);
 
             case SupplyPhase.ToJangan:
@@ -596,6 +693,7 @@ sealed class FieldPilot
         bool hasBricks = !view.NeedsBricks || (purchaseSubmitted && view.Stock is BrickStock.QuantityVisible or BrickStock.Two or BrickStock.One);
         if (hasBricks)
         {
+            smithBoughtThisVisit = true;
             if (view.SmithyDialog != SmithyDialogState.None)
             {
                 if (buyCloseAt == TimeSpan.MinValue || view.Now - buyCloseAt >= TimeSpan.FromMilliseconds(500))
@@ -799,6 +897,7 @@ sealed class FieldPilot
             escapeUntil = TimeSpan.MinValue;
             escapeCycleIndex = 0;
             lastEscapeAnchor = null;
+            forbiddenEscapeSince = TimeSpan.MinValue;
             recentWallSteps.Clear();
             if (waypointMap == map)
             {
@@ -815,8 +914,23 @@ sealed class FieldPilot
         {
             waypointMap = null;
             escapeDirection = null;
-            return HoldAway(map, x, y, now, "성문이나 성벽 외곽 안전 구역에서 안쪽으로 이동", allowDash: false);
+            if (forbiddenEscapeSince == TimeSpan.MinValue)
+                forbiddenEscapeSince = now;
+            // 12월 6일 22:58 만리장성2 (2,52)~(2,51): 서쪽 끝 금지 구역에서 화면이 좌우와 한쪽 위아래를 벽(V)으로 잡아
+            // 남은 금지 칸 하나로만 위아래를 오가며 갇혔다. 좌표가 계속 바뀌어 막힘 감지도 안 걸렸다.
+            // 금지 구역에서 1.5초 넘게 못 나가면 근처의 화면 벽을 지우고 4초간 새로 잡지 않으며, 실제로 부딪친 벽(P)만 피한다.
+            bool ignoreVisual = now - forbiddenEscapeSince >= ForbiddenEscapeVisionLimit;
+            if (ignoreVisual)
+            {
+                ClearVisualBlocksNear(map, x, y, 2);
+                if (!(visualSuppressUntil.TryGetValue(map, out TimeSpan until) && until > now))
+                    visualSuppressUntil[map] = now + TimeSpan.FromSeconds(4);
+            }
+            return HoldAway(map, x, y, now,
+                ignoreVisual ? "성벽 외곽 안전 구역에서 화면 벽을 무시하고 안쪽으로 이동" : "성문이나 성벽 외곽 안전 구역에서 안쪽으로 이동",
+                allowDash: false, ignoreVisual: ignoreVisual);
         }
+        forbiddenEscapeSince = TimeSpan.MinValue;
 
         if (escapeDirection is FieldKey escKey && now < escapeUntil)
         {
@@ -1568,6 +1682,10 @@ sealed class FieldPilot
         _ => (0, 0)
     };
 
+    // 털보네대장간 안은 좁다(기록상 (5,9)~(5,11)). 국내성 문 앞은 (59,122) 근처라 둘이 겹치지 않는다.
+    private static bool IsSmithyInteriorCoord(FieldView view)
+        => view.X is int x && view.Y is int y && x is >= 0 and <= 15 && y is >= 0 and <= 20;
+
     private FieldCommand WalkSmithRoute(int sx, int sy, TimeSpan now)
     {
         // 벽돌을 사러 갈 때는 풍신보를 쓰지 않는다. 서문 도로는 y=108이고, 그 높이로 맞춘 뒤에만 다리를 건넌다.
@@ -1583,7 +1701,10 @@ sealed class FieldPilot
         }
 
         if (sx == 59 && sy is >= 120 and <= 124)
+        {
+            smithDoorEnterAt = now;
             return HoldKey(FieldKey.Up, now, "털보네대장간 문으로 걸어 입장", allowDash: false);
+        }
 
         // 옆벽을 따라 비비지 않고 아래 도로로만 내려온다.
         if (sx is >= 50 and <= 66 && sy <= 121)
@@ -1693,7 +1814,7 @@ sealed class FieldPilot
         return new FieldCommand(direction, null, dash, reason);
     }
 
-    private FieldCommand HoldAway(string map, int x, int y, TimeSpan now, string reason, bool allowDash = true)
+    private FieldCommand HoldAway(string map, int x, int y, TimeSpan now, string reason, bool allowDash = true, bool ignoreVisual = false)
     {
         GameMap area = WallAtlas.Maps[map];
         int centerX = area.Width / 2;
@@ -1710,7 +1831,10 @@ sealed class FieldPilot
             if (nextX < 0 || nextX >= area.Width || nextY < 0 || nextY >= area.Height)
                 continue;
 
-            int passable = IsBlocked(map, nextX, nextY, now) ? 0 : 1;
+            bool blocked = ignoreVisual
+                ? blockedTiles.TryGetValue((map, nextX, nextY), out var bumped) && bumped.Until > now
+                : IsBlocked(map, nextX, nextY, now);
+            int passable = blocked ? 0 : 1;
             int portDist = WallAtlas.SafetyDistance(map, nextX, nextY, allowedWalls);
             int centerDist = Math.Abs(nextX - centerX) + Math.Abs(nextY - centerY);
             if (passable > bestPassable
@@ -1823,7 +1947,7 @@ sealed class FieldPilot
         _ => throw new ArgumentOutOfRangeException(nameof(digit), digit, "숫자만 입력할 수 있습니다.")
     };
 
-    private FieldCommand DecideGuknaeSecretary(FieldView view)
+    private FieldCommand DecideGuknaeSecretary(FieldView view, string opening = "벽돌이 없어 국내성 비서를 연다")
     {
         if (secretaryUsingMouse)
             return DecideSecretaryMouse(view);
@@ -1841,7 +1965,7 @@ sealed class FieldPilot
         return ChooseSecretary(
             view.Now,
             FieldKey.Guknae,
-            "벽돌이 없어 국내성 비서를 연다",
+            opening,
             "국내성 비서 선택 대기",
             "국내성 비서를 사용",
             "국내성 도착 대기");
@@ -1936,7 +2060,8 @@ sealed class FieldPilot
         Buy,
         ToJangan,
         BlinkNorth,
-        WalkGate
+        WalkGate,
+        Retreat
     }
 }
 
@@ -2089,7 +2214,8 @@ sealed class FieldInput : IDisposable
                 }
                 if (MacBridge.PasteText(hangulOnly))
                 {
-                    Thread.Sleep(200);
+                    // 칸 수 확인(ReadPuzzleCells)이 따로 기다리므로 여기서는 짧게(12/9 15초 판 세 번 넣기, 200→100ms).
+                    Thread.Sleep(100);
                     imeNote = "붙여넣기(Cmd+V, 입력기 안 거침)";
                     return true;
                 }
@@ -2263,9 +2389,15 @@ sealed class FieldInput : IDisposable
             WinBridge.TrySetHangul(targetWindow, false, out _);
     }
 
+    // 직전 화면에서 입력칸이 비어 있었으면 실행기가 true로 둔다. 다음 한 번의 비우기에서만 쓰고 지운다.
+    // 비어 있으면 백스페이스 8번(0.64초)을 보내지 않는다(12/9 15초 판 세 번 넣기). 칸에 글자가 있으면 예전처럼 지운다.
+    public bool PuzzleFieldKnownEmpty { get; set; }
+
     // 입력칸을 눌러 커서를 두고 백스페이스로 비운다.
     public bool ClearPuzzleField()
     {
+        bool knownEmpty = PuzzleFieldKnownEmpty;
+        PuzzleFieldKnownEmpty = false;
         if (!SendEnabled || !TargetFocused)
             return false;
         ReleaseAll();
@@ -2274,6 +2406,8 @@ sealed class FieldInput : IDisposable
         if (!PerformClick(PuzzleFieldClick))
             return false;
         Thread.Sleep(120);
+        if (knownEmpty)
+            return true;
         for (int i = 0; i < 8; i++)
             TapVirtualKey(0x08);
         return true;
@@ -2500,12 +2634,18 @@ static class FieldRehearsal
         CheckBrickRunStartsWithSecretary(failures);
         CheckGuknaeSecretaryFallsBackToDoubleClick(failures);
         CheckGuknaeSecretaryNameIsFound(failures);
+        CheckPuzzleGuardRetreat(failures);
+        PuzzleGuard.Check(failures);
+        PuzzleTimer.Check(failures);
+        PuzzleClock.Check(failures);
         CheckReturnConfirmClicksYesThenEnter(failures);
         CheckBlinkUsesNumberAndEnter(failures);
         CheckSmithUsesBridge(failures);
         CheckSmithyBuyAndExit(failures);
+        CheckSmithyStaleTitleDoesNotWalkOut(failures);
         CheckJanganGateAndWorldMap(failures);
         CheckHoldAwayNeverDeadlocks(failures);
+        CheckEdgeEscapeIgnoresFalseVisionWalls(failures);
         CheckSupportedWallsRestriction(failures);
         CheckStuckDetour(failures);
         CheckObstacleBfsRoutesAroundFlag(failures);
@@ -2705,6 +2845,46 @@ static class FieldRehearsal
             failures.Add("사용할 물건 목록이 남아 있으면 U를 다시 누르지 않고 M을 다시 눌러야 합니다.");
     }
 
+    // 허풍선 경계: 만리장성에서 국내성 비서(U 다음 M)를 쓰고, 국내성에 닿으면 서고, 해제되면 장안성 비서로 돌아간다.
+    private static void CheckPuzzleGuardRetreat(List<string> failures)
+    {
+        var pilot = new FieldPilot(new Random(1));
+        pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.Zero));
+        pilot.RequestRetreat();
+        FieldCommand open = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.FromSeconds(1)));
+        FieldCommand tooSoon = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.FromMilliseconds(1250)));
+        FieldCommand select = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.FromMilliseconds(1900)));
+        if (open.Tap != FieldKey.Secretary || tooSoon.Tap is not null || select.Tap != FieldKey.Guknae || !pilot.Retreating)
+            failures.Add("허풍선 경계: 벽돌이 있어도 국내성 비서 U를 누른 뒤 M을 눌러야 합니다.");
+
+        FieldCommand duringPuzzle = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.FromSeconds(3), PuzzleOpen: true));
+        if (duringPuzzle.Tap is not null || duringPuzzle.Hold is not null || duringPuzzle.Click is not null)
+            failures.Add("허풍선 경계: 허풍선이 떠 있는 동안에는 비서를 누르지 않아야 합니다.");
+
+        FieldCommand yes = pilot.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.FromSeconds(4), ReturnConfirmOpen: true));
+        if (yes.Click is null && yes.Tap is null)
+            failures.Add("허풍선 경계: 귀환 창이 뜨면 예를 눌러야 합니다.");
+
+        FieldCommand arrived = pilot.Decide(new FieldView(WallAtlas.Guknae, 60, 100, false, false, TimeSpan.FromSeconds(6)));
+        FieldCommand stay = pilot.Decide(new FieldView(WallAtlas.Guknae, 60, 100, false, false, TimeSpan.FromSeconds(8)));
+        if (!pilot.RetreatArrived || arrived.Tap is not null || arrived.Hold is not null || stay.Tap is not null || stay.Hold is not null)
+            failures.Add("허풍선 경계: 국내성에 닿으면 아무 키도 누르지 않고 서 있어야 합니다(벽돌 보급 길로 가면 안 됨).");
+
+        pilot.ReleaseRetreat();
+        pilot.Decide(new FieldView(WallAtlas.Guknae, 60, 100, false, false, TimeSpan.FromSeconds(10)));
+        FieldCommand jangan = pilot.Decide(new FieldView(WallAtlas.Guknae, 60, 100, false, false, TimeSpan.FromSeconds(11)));
+        FieldCommand janganSelect = pilot.Decide(new FieldView(WallAtlas.Guknae, 60, 100, false, false, TimeSpan.FromSeconds(12)));
+        if (pilot.Retreating || jangan.Tap != FieldKey.Secretary || janganSelect.Tap != FieldKey.Jangan)
+            failures.Add("허풍선 경계 해제: 국내성이면 장안성 비서(U 다음 C)로 만리장성에 돌아가야 합니다.");
+
+        var onWall = new FieldPilot(new Random(1));
+        onWall.RequestRetreat();
+        onWall.ReleaseRetreat();
+        onWall.Decide(new FieldView(WallAtlas.Wall3, 16, 46, false, false, TimeSpan.Zero));
+        if (onWall.Retreating || onWall.IsSupplying)
+            failures.Add("허풍선 경계 해제: 이미 만리장성이면 순찰로 돌아가야 합니다.");
+    }
+
     private static void CheckGuknaeSecretaryFallsBackToDoubleClick(List<string> failures)
     {
         var pilot = new FieldPilot(new Random(1));
@@ -2767,8 +2947,10 @@ static class FieldRehearsal
         using var live = Cv2.ImRead(shot, ImreadModes.Color);
         if (live.Empty() || live.Width != 1920 || live.Height != 1080)
             return;
-        if (!screen.TryFindGuknaeSecretary(live, out int liveX, out int liveY) || liveY < 410 || liveY > 460)
-            failures.Add($"지금 화면의 국내성비서 줄이 아닙니다. ({liveX},{liveY})");
+        // 아이템 창의 국내성비서 줄 위치는 계정마다 다르다(옛 계정 y≈430, 12월 6일 바꾼 계정은 m줄 y≈347).
+        // 그래서 위치는 묻지 않고, 아이템 창이 열린 화면이면 찾아야 한다는 것만 본다.
+        if (screen.IsInventoryVisible(live) && !screen.TryFindGuknaeSecretary(live, out _, out _))
+            failures.Add("지금 화면의 아이템 창에서 국내성비서를 못 찾았습니다.");
     }
 
     private static void CheckReturnConfirmClicksYesThenEnter(List<string> failures)
@@ -2843,6 +3025,45 @@ static class FieldRehearsal
         FieldCommand enter = pilot.Decide(view with { Map = WallAtlas.Guknae, X = 59, Y = 121, Now = TimeSpan.FromSeconds(2.4) });
         if (enter.Hold != FieldKey.Up)
             failures.Add("털보네대장간 입구 (59,121)에서 위로 들어가야 합니다.");
+    }
+
+    private static void CheckSmithyStaleTitleDoesNotWalkOut(List<string> failures)
+    {
+        // 12/8 22:07, 22:08 실전: 문으로 들어간 직후 이름은 '국내성'인데 좌표는 (5,10)이었다.
+        // 그때 아래로 걸어 나갔고, 벽돌 없이 장안성으로 가거나 국내성 NPC를 상인으로 알고 눌렀다.
+        var pilot = new FieldPilot(new Random(1));
+        var t = TimeSpan.Zero;
+        FieldCommand D(FieldView view) => pilot.Decide(view);
+
+        D(new FieldView(WallAtlas.Wall3, 16, 46, true, false, t));
+        D(new FieldView(WallAtlas.Wall3, 16, 46, true, false, t += TimeSpan.FromMilliseconds(250)));
+        D(new FieldView(WallAtlas.Guknae, 204, 108, true, false, t += TimeSpan.FromMilliseconds(250)));
+        D(new FieldView(WallAtlas.Guknae, 204, 108, true, false, t += TimeSpan.FromMilliseconds(250)));
+        D(new FieldView(WallAtlas.Guknae, 204, 108, true, false, t += TimeSpan.FromMilliseconds(200)));
+        D(new FieldView(WallAtlas.Guknae, 16, 108, true, false, t += TimeSpan.FromMilliseconds(200)));
+        FieldCommand enter = D(new FieldView(WallAtlas.Guknae, 59, 123, true, false, t += TimeSpan.FromMilliseconds(300)));
+        if (enter.Hold != FieldKey.Up)
+        {
+            failures.Add($"대장간 문 (59,123)에서 위로 들어가야 합니다: {enter.Reason}");
+            return;
+        }
+        FieldCommand stale = D(new FieldView(WallAtlas.Guknae, 5, 10, true, false, t += TimeSpan.FromMilliseconds(300)));
+        if (stale.Hold is not null || stale.Tap is not null || stale.Click is not null)
+            failures.Add($"입장 직후 이름이 국내성이고 좌표가 (5,10)이면 기다려야 합니다: {stale.Reason}");
+
+        D(new FieldView(WallAtlas.Smith, 5, 10, true, false, t += TimeSpan.FromMilliseconds(300)));
+        FieldCommand staleSmith = D(new FieldView(WallAtlas.Smith, 59, 122, true, false, t += TimeSpan.FromMilliseconds(300)));
+        if (staleSmith.Click is not null || staleSmith.Hold is not null || staleSmith.Tap is not null)
+            failures.Add($"이름이 대장간인데 좌표가 국내성 문 앞이면 상인을 누르지 말아야 합니다: {staleSmith.Reason}");
+
+        FieldCommand outside = D(new FieldView(WallAtlas.Guknae, 59, 122, true, false, t += TimeSpan.FromMilliseconds(300), Stock: BrickStock.Absent));
+        if (outside.Hold != FieldKey.Up || outside.Tap is not null)
+            failures.Add($"벽돌 없이 국내성으로 나왔으면 장안성 비서가 아니라 대장간 문으로 다시 들어가야 합니다: {outside.Reason}");
+
+        FieldCommand back = D(new FieldView(WallAtlas.Smith, 5, 9, true, false, t += TimeSpan.FromMilliseconds(400)));
+        FieldCommand npc = D(new FieldView(WallAtlas.Smith, 5, 9, true, false, t += TimeSpan.FromMilliseconds(300)));
+        if (npc.Click is null && back.Click is null)
+            failures.Add("다시 들어간 뒤 대장간 상인을 눌러야 합니다.");
     }
 
     private static void CheckSmithyBuyAndExit(List<string> failures)
@@ -2951,6 +3172,29 @@ static class FieldRehearsal
             now += TimeSpan.FromMilliseconds(200);
         }
         failures.Add("출구 완충 구역을 10걸음 안에 벗어나지 못했습니다.");
+    }
+
+    // 12/6 22:59 실전: 만리장성2 서쪽 끝 (2,52)·(2,51)에서 화면 판독이 안쪽(오른쪽)과 아래·왼쪽을 벽(V)으로 잡아,
+    // 금지 구역을 벗어나려는 HoldAway가 위·아래만 번갈아 눌러 1분 넘게 제자리 왕복했다(좌표가 바뀌어 멈춤 감지도 안 걸림).
+    // 화면은 매 프레임 같은 V를 다시 보고한다. 2초 안팎으로 안쪽으로 빠져나와야 한다.
+    private static void CheckEdgeEscapeIgnoresFalseVisionWalls(List<string> failures)
+    {
+        var pilot = new FieldPilot(new Random(1));
+        (int X, int Y)[] falseWalls = [(3, 51), (3, 52), (1, 51), (1, 52), (2, 50), (2, 53)];
+        int x = 2;
+        int y = 52;
+        var now = TimeSpan.Zero;
+        for (int step = 0; step < 40; step++)
+        {
+            pilot.ObserveTerrain(WallAtlas.Wall2, falseWalls.Select(w => new TileScan(w.X, w.Y, false, true)).ToList(), now);
+            FieldCommand command = pilot.Decide(new FieldView(WallAtlas.Wall2, x, y, false, false, now));
+            if (command.Hold is FieldKey key)
+                (x, y) = Move(x, y, key);
+            now += TimeSpan.FromMilliseconds(200);
+            if (!WallAtlas.IsForbiddenPatrolTile(WallAtlas.Wall2, x, y, null) && x >= 3)
+                return;
+        }
+        failures.Add($"만리장성2 서쪽 끝에서 화면이 잘못 잡은 벽 때문에 8초 동안 금지 구역을 못 벗어났습니다(마지막 ({x},{y})).");
     }
 
     private static void CheckSupportedWallsRestriction(List<string> failures)

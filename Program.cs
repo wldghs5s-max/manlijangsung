@@ -31,6 +31,28 @@ for (int i = 0; i < args.Length; i++)
         Console.WriteLine(usage);
         return 0;
     }
+    // 진단용: 녹화 영상에서 서버 연결 확인 창이 보인 프레임 수를 센다(입력은 보내지 않음).
+    if (arg == "--scan-server-dialog" && i + 1 < args.Length)
+    {
+        BundledFiles.Prepare();
+        using var scanHud = new HudReader();
+        using var scanVideo = File.OpenRead(Path.GetFullPath(args[++i]));
+        using var scanCapture = new VideoCapture(scanVideo, VideoCaptureAPIs.FFMPEG, Array.Empty<int>());
+        using var scanFrame = new Mat();
+        int total = 0, found = 0, first = -1;
+        while (scanCapture.Read(scanFrame) && !scanFrame.Empty())
+        {
+            if (scanHud.HasSystemConfirmDialog(scanFrame))
+            {
+                found++;
+                if (first < 0)
+                    first = total;
+            }
+            total++;
+        }
+        Console.WriteLine($"서버 확인 창 {found}/{total}프레임 | 처음 {first}번째");
+        return 0;
+    }
     if (arg == "--verify")
     {
         verify = true;
@@ -174,6 +196,9 @@ try
 
     using var screen = new RepairScreen();
     using var puzzles = new CharacterPuzzleReader(Path.GetFileName(path));
+    // 시험용: BONGHWANG_BG_COMPOSITE=1 이면 실전처럼 합성 판독을 뒤에서 돌리고, 프레임마다 0.17초 쉬어 실전 속도(약 0.2초 간격)를 흉내 낸다.
+    bool backgroundTrial = Environment.GetEnvironmentVariable("BONGHWANG_BG_COMPOSITE") == "1";
+    puzzles.BackgroundComposite = backgroundTrial;
     var counter = new RepairCounter(brickPurchaseQuantity);
     Console.WriteLine($"영상 {Path.GetFileName(path)} | 퀘스트 목표 {questTarget:N0}회 | 벽돌 구매 단위 {brickPurchaseQuantity}개");
 
@@ -192,6 +217,8 @@ try
         }
 
         var timestamp = TimeSpan.FromSeconds(seconds);
+        if (backgroundTrial)
+            Thread.Sleep(170);
         counter.Observe(screen, frame, timestamp);
         puzzles.Observe(frame, timestamp);
         if (puzzles.TryCurrentAnswer(timestamp, out string earlyAnswer, out string earlyDetail)
@@ -277,6 +304,7 @@ static int RunRehearsal()
     if (OperatingSystem.IsMacOS() && !MacBridge.ClickPlaceSelfTest())
         failures.Add("화면 밖 창 좌표를 화면 안 좌표보다 골랐습니다.");
     SquirrelTracker.Check(failures);
+    ConsonantShape.Check(failures);
     failures.AddRange(RehearseCharacters("public/허풍선영상.mp4"));
     failures.AddRange(RehearseCharacters("public/허풍선영상2.mp4"));
     failures.AddRange(RehearseCharacters("public/만리장성수리.mp4"));
@@ -354,6 +382,7 @@ static int RunPilot()
         failures.Add($"만리장성 1~4 템플릿이 모두 필요합니다. 현재: {string.Join(", ", hud.SupportedWalls)}");
     failures.AddRange(ExpectWorldMap(hud, "public/만리장성수리.mp4", TimeSpan.FromSeconds(7), TimeSpan.FromSeconds(10.5)));
     failures.AddRange(ExpectSmithyDialogs(hud, "public/벽돌구매.mp4", TimeSpan.FromSeconds(13), TimeSpan.FromSeconds(18.5)));
+    failures.AddRange(ExpectServerDialogs(hud));
     failures.AddRange(ExpectTransitionSequence(hud, "public/MapleStory Worlds-신바람_ 봉황 2026-11-26 21-44-05.mp4",
         [WallAtlas.Wall3, WallAtlas.Wall4, WallAtlas.Wall3], "만리장성 3↔4"));
     failures.AddRange(ExpectTransitionSequence(hud, "public/MapleStory Worlds-신바람_ 봉황 2026-11-26 21-44-26.mp4",
@@ -450,6 +479,52 @@ static List<string> ExpectWorldMap(HudReader hud, string recording, TimeSpan fro
         }
     }
     return ["지역지도 화면을 판별하지 못했습니다."];
+}
+
+// 서버 연결 확인 창(재접속 묻기, 연결 중)은 바닥 색과 상관없이 찾아야 하고, 평소 화면·수리·구매·허풍선 화면에서는 아니어야 한다.
+// 12/9 01:35: 푸른 돌바닥(만리장성2)에서 창을 놓쳐 Enter로 재접속 OK를 눌렀다.
+static List<string> ExpectServerDialogs(HudReader hud)
+{
+    var failures = new List<string>();
+    string[] positives =
+    [
+        "Verification/server-dialog-reconnect-blue-floor.jpg",
+        "Verification/server-dialog-connecting.jpg",
+        "Verification/server-dialog-reconnect-1208.png",
+    ];
+    foreach (string still in positives)
+    {
+        using Mat image = Cv2.ImRead(Path.GetFullPath(still), ImreadModes.Color);
+        if (image.Empty())
+            failures.Add("서버 확인 창 정지화면 없음 " + still);
+        else if (!hud.HasSystemConfirmDialog(image))
+            failures.Add("서버 확인 창을 찾지 못했습니다 " + still);
+    }
+
+    int checkedFrames = 0;
+    foreach (string recording in new[] { "public/만리장성수리.mp4", "public/벽돌구매.mp4", "public/허풍선영상.mp4", "public/허풍선영상2.mp4" })
+    {
+        string path = Path.GetFullPath(recording);
+        if (!File.Exists(path))
+            continue;
+        using var video = File.OpenRead(path);
+        using var capture = new VideoCapture(video, VideoCaptureAPIs.FFMPEG, Array.Empty<int>());
+        using var frame = new Mat();
+        int index = 0;
+        while (capture.Read(frame) && !frame.Empty())
+        {
+            if (index++ % 10 != 0)
+                continue;
+            checkedFrames++;
+            if (hud.HasServerDialogText(frame))
+            {
+                failures.Add($"서버 확인 창이 없는 {Path.GetFileName(path)} {index}번째 프레임에서 창을 찾았다고 봤습니다.");
+                break;
+            }
+        }
+    }
+    Console.WriteLine($"화면 서버 확인 창 | 정지화면 {positives.Length}장 찾음 | 영상 {checkedFrames}프레임 오검출 {(failures.Count == 0 ? "없음" : "있음")}");
+    return failures;
 }
 
 static List<string> ExpectSmithyDialogs(HudReader hud, string recording, TimeSpan from, TimeSpan to)
