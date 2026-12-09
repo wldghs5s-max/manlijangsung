@@ -547,6 +547,9 @@ sealed class CharacterPuzzleReader : IDisposable
 
     // 합성 그림 아홉 장을 따로 판독하고(한 장으로 이어 붙이면 162442에서 틀려서 따로 읽는다),
     // 이 회차 동안 쌓은 표로 자리마다 정한다. 동률이면 한 장씩 판독 글자, 아니면 먼저 나온 글자.
+    // 시험용: BONGHWANG_DUMP_DIR에 합성 그림을 남긴다(영상 재생에서만 쓴다).
+    private static readonly string? DumpDir = Environment.GetEnvironmentVariable("BONGHWANG_DUMP_DIR") is { Length: > 0 } dump && Directory.Exists(dump) ? dump : null;
+
     private void ReadComposite()
     {
         if (ocrError is not null)
@@ -565,6 +568,8 @@ sealed class CharacterPuzzleReader : IDisposable
                 if (!Cv2.ImEncode(".png", image, out byte[] png) || png.Length < 32)
                     return;
                 File.WriteAllBytes(compositePath, png);
+                if (DumpDir is not null)
+                    File.WriteAllBytes(Path.Combine(DumpDir, $"a{attempt}-i{ink.Frames:000}-v{reads.Count}.png"), png);
                 session ??= OpenSession();
                 reads.Add(SlotsOf(session.Read(compositePath), image.Width));
             }
@@ -735,12 +740,19 @@ sealed class CharacterPuzzleReader : IDisposable
             ApplyComposite(reads);
     }
 
+    // 한 장씩 판독이 그 자리에서 확실하면(3표 이상, 2등보다 2표 이상) 합성 표에 1점 대신 3점을 더한다.
+    // 12/10 01:32 판 2회차 첫 자리는 합성 표가 각/격 사이를 오가다 15초 마감에 '각'(오답)이었는데, 한 장씩 판독은 내내 '격 3/3'이었다.
+    // 맥 녹화 27회차를 실전 속도로 다시 돌려 비교: 1점 21/27, 3점 22/27(축·격 바로잡음), 영상 그대로 재생은 둘 다 22/27.
+    // 5점·9점은 확실한 한 장 판독이 틀린 칸(을흑·잠군·단식)을 따라가 21/27·20/27로 나빠졌다. BONGHWANG_SINGLE_W로 바꿔 볼 수 있다.
+    private static readonly double SingleConfidentWeight =
+        double.TryParse(Environment.GetEnvironmentVariable("BONGHWANG_SINGLE_W"), NumberStyles.Float, CultureInfo.InvariantCulture, out double singleW) && singleW is >= 0 and <= 20 ? singleW : 3;
+
     private void ApplyComposite(List<string> reads)
     {
         // 12/6 04:42 계정 잠김 뒤 저장 영상 21판(정답 확인)으로 고른 방식:
         // 마지막 합성 한 번만 쓰면 판독마다 상/장, 슴/습처럼 오락가락해서 그 순간 값으로 틀렸다(04:42 1·3회차).
         // 그래서 이 회차의 합성 판독을 전부 자리별로 쌓는다. 한 번 판독(그림 아홉 장)이 자리마다 아홉 표를 내고,
-        // 쌓인 표를 판독 횟수로 나눠 아홉 표 만점으로 맞춘 뒤 한 장씩 판독 글자에 1표를 더한다(최대 10점).
+        // 쌓인 표를 판독 횟수로 나눠 아홉 표 만점으로 맞춘 뒤 한 장씩 판독 글자에 1표(그 자리가 확실하면 3표)를 더한다.
         // 21판 실험: 기존 방식 13/21, 이 방식 17/21. 확정(아래)한 판은 한 번도 틀리지 않았다.
         compositeReads++;
         for (int slot = 0; slot < 6; slot++)
@@ -772,7 +784,7 @@ sealed class CharacterPuzzleReader : IDisposable
             if (IsSyllable(old[slot]))
             {
                 score.TryGetValue(old[slot], out double sum);
-                score[old[slot]] = sum + 1;
+                score[old[slot]] = sum + (slots[slot].IsConfident() ? SingleConfidentWeight : 1);
             }
             if (score.Count == 0)
             {

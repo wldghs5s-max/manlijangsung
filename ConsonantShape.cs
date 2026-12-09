@@ -121,6 +121,52 @@ sealed class ConsonantShape
         return opened;
     }
 
+    private const int MinHole = 8;
+
+    // 덩어리 상자 안에서 상자 테두리와 이어지지 않은 빈 칸 수(구멍 넓이).
+    private static int Holes(int[,] label, int id, int y0, int y1, int x0, int x1)
+    {
+        int h = y1 - y0 + 1;
+        int w = x1 - x0 + 1;
+        var seen = new bool[h, w];
+        var queue = new Queue<(int Y, int X)>();
+        void Seed(int y, int x)
+        {
+            if (label[y0 + y, x0 + x] == id || seen[y, x])
+                return;
+            seen[y, x] = true;
+            queue.Enqueue((y, x));
+        }
+        for (int y = 0; y < h; y++)
+        {
+            Seed(y, 0);
+            Seed(y, w - 1);
+        }
+        for (int x = 0; x < w; x++)
+        {
+            Seed(0, x);
+            Seed(h - 1, x);
+        }
+        while (queue.Count > 0)
+        {
+            (int y, int x) = queue.Dequeue();
+            if (y > 0) Seed(y - 1, x);
+            if (y < h - 1) Seed(y + 1, x);
+            if (x > 0) Seed(y, x - 1);
+            if (x < w - 1) Seed(y, x + 1);
+        }
+        int holes = 0;
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                if (label[y0 + y, x0 + x] != id && !seen[y, x])
+                    holes++;
+            }
+        }
+        return holes;
+    }
+
     // 0=ㅅ 표, 1=ㅈ 표, -1=판정 없음.
     private static int Vote(bool[,] m, bool vowelBeside)
     {
@@ -165,6 +211,10 @@ sealed class ConsonantShape
                 if (meanY > 55 || (vowelBeside && meanX > w * 0.62))
                     continue;
                 if (bh > 40 || bh < 10 || bw < 14 || bw > 50)
+                    continue;
+                // 구멍이 있는 덩어리(ㅇ 고리 등)는 ㅅ·ㅈ이 아니다. 12/10 01:32 3회차 '송'은 아래 ㅇ 고리의 윗변을 가로획으로 세어 ㅈ14/ㅅ3이 됐다.
+                // 구멍 8칸 이상인 덩어리를 빼면 저장 영상 27칸이 맞음 25·보류 2·틀림 0(빼기 전 24·2·1)이고 다른 칸 판정은 그대로였다.
+                if (Holes(label, next, y0, y1, x0, x1) >= MinHole)
                     continue;
                 if (size > bestSize)
                 {
@@ -233,11 +283,13 @@ sealed class ConsonantShape
     }
 
     // 저장한 글자 영역 프레임 띠(382x92 프레임을 세로로 이어 붙임)로 판정을 확인한다.
-    // 12/9 01:34 1회차 넷째 자리 '삭'(판독기가 '작'으로 읽어 오답), 12/8 20:43 둘째 자리 '장'(통과한 판).
+    // 12/9 01:34 1회차 넷째 자리 '삭'(판독기가 '작'으로 읽어 오답), 12/8 20:43 둘째 자리 '장'(통과한 판), 12/10 01:32 3회차 여섯째 '송'.
     public static void Check(List<string> failures)
     {
         Expect(failures, "Verification/consonant-siot-sak-0134.png", 3, true, 'ㅅ');
         Expect(failures, "Verification/consonant-jieut-jang-2043.png", 1, true, 'ㅈ');
+        // 12/10 01:32 3회차 여섯째 '송'(모음 아래). 아래 ㅇ 고리를 ㅈ 가로획으로 세지 않아야 한다.
+        Expect(failures, "Verification/consonant-siot-song-0132.png", 5, false, 'ㅅ');
     }
 
     private static void Expect(List<string> failures, string path, int slot, bool vowelBeside, char want)
