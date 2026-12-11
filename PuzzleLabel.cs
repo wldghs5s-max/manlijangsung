@@ -46,7 +46,8 @@ static class PuzzleLabel
         foreach (string dir in dirs)
         {
             string id = Path.GetFileName(dir);
-            if (HasPassedRound(Path.Combine(dir, "event.json")))
+            // 보기 모드 기록은 '성공'이 적혀 있어도 프로그램이 넣은 답이 아니다(판별기 판독). 사람이 친 키로 붙인다.
+            if (!HasKeys(dir) && HasPassedRound(Path.Combine(dir, "event.json")))
             {
                 skipped++;
                 continue; // 프로그램이 넣어 통과한 답이 이미 정답이다.
@@ -87,7 +88,9 @@ static class PuzzleLabel
     private static string Show(string? s) => string.IsNullOrEmpty(s) ? "-" : s;
 
     // 보기 모드가 남긴 keys.json: Enter로 낸 답 가운데 한글 여섯 자인 마지막 것. 세 번 다 냈으면 마지막도 틀렸을 수 있어 뺀다.
-    private static bool TryKeys(string dir, out string truth, out string reason)
+    public static bool HasKeys(string dir) => File.Exists(Path.Combine(dir, "keys.json"));
+
+    public static bool TryKeys(string dir, out string truth, out string reason)
     {
         truth = "";
         reason = "";

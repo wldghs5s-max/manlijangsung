@@ -400,6 +400,11 @@ static class PuzzleLab
         JsonElement rootEl = doc.RootElement;
         if (rootEl.TryGetProperty("프레임시각", out JsonElement timeEl) && timeEl.ValueKind == JsonValueKind.Array)
             times = timeEl.EnumerateArray().Select(e => e.GetDouble()).ToArray();
+        // 보기 모드 기록(keys.json 있음)은 프로그램이 넣지 않았는데도 판이 닫히면 '성공'으로 적혀 그 '입력'은 판별기 판독일 뿐이다(12/10).
+        // 사람이 친 답(정답.txt, 없으면 keys.json)만 정답으로 쓴다.
+        string dir = Path.GetDirectoryName(eventPath)!;
+        if (PuzzleLabel.HasKeys(dir))
+            return PuzzleLabel.TryStored(dir, out truth) || PuzzleLabel.TryKeys(dir, out truth, out _);
         if (rootEl.TryGetProperty("회차", out JsonElement rounds) && rounds.ValueKind == JsonValueKind.Array)
         {
             foreach (JsonElement round in rounds.EnumerateArray())
@@ -413,6 +418,6 @@ static class PuzzleLab
             }
         }
         // 사람이 직접 푼 판: --puzzle-label 이 입력창에서 읽어 둔 정답
-        return PuzzleLabel.TryStored(Path.GetDirectoryName(eventPath)!, out truth);
+        return PuzzleLabel.TryStored(dir, out truth);
     }
 }

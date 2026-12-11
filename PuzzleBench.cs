@@ -90,6 +90,10 @@ static class PuzzleBench
         JsonElement rootEl = doc.RootElement;
         if (rootEl.TryGetProperty("프레임시각", out JsonElement timeEl) && timeEl.ValueKind == JsonValueKind.Array)
             times = timeEl.EnumerateArray().Select(e => e.GetDouble()).ToArray();
+        // 보기 모드 기록의 '성공' 입력은 판별기 판독이다. 사람이 친 답으로 채점한다(PuzzleLab.TryTruth와 같음).
+        string dir = Path.GetDirectoryName(eventPath)!;
+        if (PuzzleLabel.HasKeys(dir))
+            return PuzzleLabel.TryStored(dir, out truth) || PuzzleLabel.TryKeys(dir, out truth, out _);
         if (rootEl.TryGetProperty("회차", out JsonElement rounds) && rounds.ValueKind == JsonValueKind.Array)
         {
             foreach (JsonElement round in rounds.EnumerateArray())
