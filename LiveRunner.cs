@@ -238,6 +238,20 @@ static class LiveRunner
         // 서버 연결 확인 창이나 0초에 멈춘 판으로 멈췄으면 자동 재개하지 않는다. 사용자가 F11을 눌러야 풀린다.
         // 12/8 22:41: 끊김 창 뒤에 남은 판을 보고 자동 재개와 멈춤을 3분 넘게 되풀이했고, 22:44:37에는 '가가가가가가'를 넣었다.
         bool disconnectPaused = false;
+        // 보기 모드(드라이런)는 사람이 직접 플레이하며 관측만 한다. 팝업·끊김 창마다 멈추면 그 뒤 판을 놓치므로(12/10 20:49)
+        // 자동 일시정지 대신 기록만 남기고 계속 본다. 같은 이유는 30초에 한 번만 적는다.
+        var watchNotes = new Dictionary<string, TimeSpan>();
+        bool KeepWatching(TimeSpan at, string why)
+        {
+            if (!options.DryRun)
+                return false;
+            if (!watchNotes.TryGetValue(why, out TimeSpan last) || at - last >= TimeSpan.FromSeconds(30))
+            {
+                watchNotes[why] = at;
+                log.Write($"[{at:hh\\:mm\\:ss}] [보기 모드] {why} 멈추지 않고 계속 관측합니다.");
+            }
+            return true;
+        }
         TimeSpan pausedWatchAt = TimeSpan.MinValue;
         // 멈춘 시각. 재개할 때 3초 넘게 멈춰 있었으면 미니게임 기록·판 시계·다람쥐 판 상태를 새로 시작한다.
         TimeSpan pausedSince = TimeSpan.MinValue;
@@ -1097,11 +1111,16 @@ static class LiveRunner
                     if (puzzleOpen && puzzleClock.Frozen(now))
                     {
                         input?.ReleaseAll();
-                        hotkey.ForcePause();
-                        autoPaused = true;
-                        disconnectPaused = true;
+                        bool frozenWatch = KeepWatching(now, "허풍선 남은시간 0초인 판이 10초 넘게 그대로입니다. 기록은 마감하고");
+                        if (!frozenWatch)
+                        {
+                            hotkey.ForcePause();
+                            autoPaused = true;
+                            disconnectPaused = true;
+                        }
                         puzzleClock.Reset();
-                        log.Write($"[{now:hh\\:mm\\:ss}] [자동 일시정지] 허풍선 남은시간 0초인 판이 10초 넘게 그대로입니다(게임이 멈췄거나 접속이 끊김). 화면을 확인한 뒤 F11로 재개하세요.");
+                        if (!frozenWatch)
+                            log.Write($"[{now:hh\\:mm\\:ss}] [자동 일시정지] 허풍선 남은시간 0초인 판이 10초 넘게 그대로입니다(게임이 멈췄거나 접속이 끊김). 화면을 확인한 뒤 F11로 재개하세요.");
                         try
                         {
                             string? closedRecord = puzzleArchive.FinishNow();
@@ -1113,7 +1132,8 @@ static class LiveRunner
                             log.Write($"[{now:hh\\:mm\\:ss}] 허풍선 기록 마감 오류: {finishError.Message}");
                         }
                         puzzleEpisodeStart = TimeSpan.MinValue;
-                        AlertSound.Play();
+                        if (!frozenWatch)
+                            AlertSound.Play();
                         Thread.Sleep(100);
                         continue;
                     }
@@ -1174,7 +1194,7 @@ static class LiveRunner
                         {
                             systemConfirmSince = now;
                         }
-                        else if (now - systemConfirmSince >= confirmHold)
+                        else if (now - systemConfirmSince >= confirmHold && !KeepWatching(now, "서버 연결 확인 창이 보입니다."))
                         {
                             input.ReleaseAll();
                             hotkey.ForcePause();
@@ -1223,7 +1243,7 @@ static class LiveRunner
                     {
                         if (unknownDialogSince == TimeSpan.MinValue)
                             unknownDialogSince = now;
-                        else if (now - unknownDialogSince >= TimeSpan.FromMilliseconds(700))
+                        else if (now - unknownDialogSince >= TimeSpan.FromMilliseconds(700) && !KeepWatching(now, "수리 창 외의 팝업/대화창이 보입니다."))
                         {
                             input.ReleaseAll();
                             hotkey.ForcePause();
@@ -1299,7 +1319,7 @@ static class LiveRunner
                                 dialogFreezeY = py;
                                 dialogFreezeSince = now;
                             }
-                            else if (now - dialogFreezeSince >= TimeSpan.FromSeconds(2))
+                            else if (now - dialogFreezeSince >= TimeSpan.FromSeconds(2) && !KeepWatching(now, "같은 자리에서 대화창이 2초 넘게 남아 있습니다."))
                             {
                                 input.ReleaseAll();
                                 hotkey.ForcePause();
@@ -1325,7 +1345,7 @@ static class LiveRunner
                     {
                         if (overlayPopupSince == TimeSpan.MinValue)
                             overlayPopupSince = now;
-                        else if (now - overlayPopupSince >= TimeSpan.FromMilliseconds(500))
+                        else if (now - overlayPopupSince >= TimeSpan.FromMilliseconds(500) && !KeepWatching(now, "화면 중앙에 미확인 팝업이 보입니다."))
                         {
                             input.ReleaseAll();
                             hotkey.ForcePause();
@@ -1357,7 +1377,7 @@ static class LiveRunner
                     {
                         if (hudLostSince == TimeSpan.MinValue)
                             hudLostSince = now;
-                        else if (now - hudLostSince >= TimeSpan.FromSeconds(5))
+                        else if (now - hudLostSince >= TimeSpan.FromSeconds(5) && !KeepWatching(now, "게임 화면/좌표 HUD가 5초 넘게 안 보입니다."))
                         {
                             input.ReleaseAll();
                             hotkey.ForcePause();
@@ -1428,7 +1448,7 @@ static class LiveRunner
                         GuknaeSecretaryAt: guknaeSecretary);
 
                     FieldCommand command = pilot.Decide(view);
-                    if (pilot.Retreating && !puzzleGuardPaused && !minigameBusy
+                    if (!options.DryRun && pilot.Retreating && !puzzleGuardPaused && !minigameBusy
                         && (pilot.RetreatArrived || now - puzzleGuardStartedAt >= TimeSpan.FromSeconds(60)))
                     {
                         input?.ReleaseAll();
@@ -1444,7 +1464,7 @@ static class LiveRunner
                         continue;
                     }
                     // 미니게임이 떠 있는 동안은 구매 멈춤을 미룬다(멈추면 자동 재개와 번갈아 판을 처리하지 못한다).
-                    if (pilot.PurchaseNeedsUser && !puzzleOpen && !puzzleArchive.Capturing && !squirrelOpen)
+                    if (!options.DryRun && pilot.PurchaseNeedsUser && !puzzleOpen && !puzzleArchive.Capturing && !squirrelOpen)
                     {
                         input?.ReleaseAll();
                         hotkey.ForcePause();
