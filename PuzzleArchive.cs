@@ -121,7 +121,10 @@ sealed class PuzzleLedger
         return true;
     }
 
-    public void ForceFinish(out string outcome, out string outcomeDetail)
+    // 판이 닫히는 걸 보지 못하고 기록을 끊는다(접속 끊김, 멈춤, 종료). 성공으로 적지 않는다.
+    // 12/12 04:03: 빈칸 제출 뒤 시간 초과로 접속이 끊긴 판이 '자동성공'으로 적혀, 그 판의 답(닭소장미궁산)이
+    // 학습 라벨 도구(--puzzle-lab, --puzzle-label)에 정답으로 잡힐 뻔했다. 회차 결과는 '종료'로 둔다.
+    public void ForceFinish(string cutOutcome, string cutDetail, out string outcome, out string outcomeDetail)
     {
         if (!Active)
         {
@@ -129,7 +132,9 @@ sealed class PuzzleLedger
             outcomeDetail = "";
             return;
         }
-        Conclude(out outcome, out outcomeDetail);
+        outcome = cutOutcome;
+        outcomeDetail = cutDetail;
+        attempts.Add(new PuzzleAttemptRecord(EpisodeAttempt, actor, submitted, "", detail, "종료", cutDetail));
         Active = false;
     }
 
@@ -233,11 +238,11 @@ sealed class PuzzleArchive : IDisposable
 
     // 멈춘 동안 열린 채 남은 기록을 지금까지로 마감한다. 그대로 두면 재개 뒤 새 판이 이 기록에 붙고,
     // 판 시계가 몇 분으로 잡혀 곧바로 비상 입력(판독 부족 채운 답)을 한다(12/6 검토).
-    public string? FinishNow()
+    public string? FinishNow(string cutOutcome, string cutDetail)
     {
         if (!ledger.Active)
             return null;
-        ledger.ForceFinish(out string outcome, out string outcomeDetail);
+        ledger.ForceFinish(cutOutcome, cutDetail, out string outcome, out string outcomeDetail);
         return Save(outcome, outcomeDetail);
     }
 
@@ -247,7 +252,7 @@ sealed class PuzzleArchive : IDisposable
     {
         if (ledger.Active)
         {
-            ledger.ForceFinish(out string outcome, out string detail);
+            ledger.ForceFinish("중단", "프로그램이 끝나 판이 닫히기 전에 기록을 마감함", out string outcome, out string detail);
             Save(outcome, detail);
         }
         ReleaseWriter();

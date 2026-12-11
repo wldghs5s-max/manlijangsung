@@ -233,6 +233,7 @@ static class LiveRunner
         int? lastKnownY = null;
         TimeSpan lastKnownAt = TimeSpan.MinValue;
         TimeSpan unknownDialogSince = TimeSpan.MinValue;
+        TimeSpan npcPanelSince = TimeSpan.MinValue;
         // 봇이 스스로 멈춘 상태인지(사용자가 F11로 멈춘 것과 구분). 스스로 멈춘 동안에도 허풍선·다람쥐는 계속 본다.
         bool autoPaused = false;
         // 서버 연결 확인 창이나 0초에 멈춘 판으로 멈췄으면 자동 재개하지 않는다. 사용자가 F11을 눌러야 풀린다.
@@ -465,6 +466,7 @@ static class LiveRunner
 
         // 답을 넣고 OK를 누른다. 멈추지 않는다: 칸이 모자라거나 비워지지 않아도 마지막에는 OK를 누르고, 결과(성공/실패)를 받는다.
         // 한 제출 안에서: 붙여넣기 → (칸이 안 맞으면) 두벌식으로 치기 → (또 안 맞으면) 입력기를 다시 잡고 치기. 마지막 시도는 칸 수와 상관없이 OK.
+        // 단, 입력칸이 0칸이면 OK를 누르지 않고 TypeFailed를 돌려준다(1초 뒤 다시 넣는다).
         // escalation 1 이상이면 칠 때 글자마다 확정하지 않고 자모를 이어서 친다. OK가 먹지 않으면 Enter.
         // maxTries: 판 시간이 얼마 안 남았으면 시도 수를 줄여 60초 안에 OK까지 누른다.
         // escalation 2 이상에서 OK·Enter가 다 먹지 않으면 RETRY를 누른다(실패로 세어지더라도 시간 초과보다 낫다).
@@ -566,6 +568,17 @@ static class LiveRunner
                         log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] 허풍선 칸이 비워지지 않습니다({cleared}칸). 그대로 OK를 눌러 결과를 받습니다.");
                     }
 
+                    // 입력칸이 0칸이면 OK를 누르지 않는다. 빈칸 제출로 판이 닫힌 적은 한 번도 없다(12/7~12/12 기록 1,748번).
+                    // 12/12 04:03: NPC 대화창이 키보드를 잡아 붙여넣기·두벌식이 모두 0칸이었는데 빈칸으로 두 번 제출했고,
+                    // 칸이 비었다는 걸 '새 글자'로 보고 다시 읽다가 시간이 다 돼 접속이 끊겼다. 덮은 창을 닫은 뒤 1초 뒤에 다시 넣는다.
+                    if (cells == 0)
+                    {
+                        steps.Add($"{round}번째 0칸, OK 안 누름");
+                        SavePuzzleFieldShot(shot, $"{tag}-{round}번째-0칸-OK안누름");
+                        log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] 허풍선 {tag} {round}번째: 입력칸이 0칸이라 OK를 누르지 않습니다(다른 창이 키보드를 잡았을 수 있음). 곧 다시 넣습니다. {ime}");
+                        note = $"{tag} | 입력칸 0칸이라 제출하지 않음 | {string.Join(", ", steps)} | {ime}";
+                        return PuzzleSend.TypeFailed;
+                    }
                     // 여기서는 칸 수와 상관없이 제출한다.
                     SavePuzzleFieldShot(shot, $"{tag}-{round}번째-OK전{cells}칸");
                     // 칸 수를 센 화면에 확인 창이 없으면 다시 캡처하지 않는다(제출 시간 줄이기). 있거나 화면이 없으면 두 번 확인한다.
@@ -740,7 +753,7 @@ static class LiveRunner
                     {
                         try
                         {
-                            string? closedRecord = puzzleArchive.FinishNow();
+                            string? closedRecord = puzzleArchive.FinishNow("중단", "멈춘 동안 판이 닫히는 걸 보지 못하고 기록을 마감함");
                             if (closedRecord is { Length: > 0 })
                                 log.Write($"[{clock.Elapsed:hh\\:mm\\:ss}] 멈추기 전 허풍선 기록을 마감했습니다. {closedRecord}");
                         }
@@ -1125,7 +1138,7 @@ static class LiveRunner
                             log.Write($"[{now:hh\\:mm\\:ss}] [자동 일시정지] 허풍선 남은시간 0초인 판이 10초 넘게 그대로입니다(게임이 멈췄거나 접속이 끊김). 화면을 확인한 뒤 F11로 재개하세요.");
                         try
                         {
-                            string? closedRecord = puzzleArchive.FinishNow();
+                            string? closedRecord = puzzleArchive.FinishNow("시간초과", "남은시간 0초인 판이 10초 넘게 그대로라 기록을 마감함");
                             if (closedRecord is { Length: > 0 })
                                 log.Write($"[{now:hh\\:mm\\:ss}] 멈춘 판의 허풍선 기록을 마감했습니다. {closedRecord}");
                         }
@@ -1207,7 +1220,7 @@ static class LiveRunner
                             {
                                 try
                                 {
-                                    string? closedRecord = puzzleArchive.FinishNow();
+                                    string? closedRecord = puzzleArchive.FinishNow("접속끊김", "판 위에 서버 연결 확인 창이 떠 기록을 마감함");
                                     if (closedRecord is { Length: > 0 })
                                         log.Write($"[{now:hh\\:mm\\:ss}] 접속이 끊겨 허풍선 기록을 마감했습니다. {closedRecord}");
                                 }
@@ -1239,6 +1252,19 @@ static class LiveRunner
                         && map != WallAtlas.Smith
                         && (screen.IsDialogPanelOpen(normalized)
                             || (WallAtlas.IsWall(map) && hud.HasCenterParchmentDialog(normalized)));
+                    // 허풍선 위에 수리 문구가 아닌 NPC 대화창(PREV/NEXT/QUIT)이 떠 있다. 이 창이 키보드를 잡아 입력칸에 아무것도 들어가지 않는다.
+                    // 12/12 04:02: 수리 창 QUIT 클릭이 창이 닫히는 순간 뒤의 NPC에 들어가 대화창이 열렸고, 수리 문구가 아니라서 그대로 17초가 지나 접속이 끊겼다.
+                    // 수리 창을 QUIT로 닫는 순간에도 글귀가 지워진 빈 두루마리가 한 프레임쯤 남는다(12/12 00:56, 03:43 판).
+                    // 그걸 NPC 창으로 보고 바로 누르면 클릭이 닫힌 창 뒤의 NPC에 들어간다. 0.7초 넘게 계속 떠 있을 때만 NPC 창으로 본다.
+                    bool npcPanelSeen = puzzleOpen
+                        && !squirrelOpen
+                        && dialog == RepairDialog.None
+                        && screen.IsDialogPanelOpen(normalized);
+                    if (!npcPanelSeen)
+                        npcPanelSince = TimeSpan.MinValue;
+                    else if (npcPanelSince == TimeSpan.MinValue)
+                        npcPanelSince = now;
+                    bool npcDialogOverPuzzle = npcPanelSeen && now - npcPanelSince >= TimeSpan.FromMilliseconds(700);
 
                     if (unknownDialog)
                     {
@@ -1439,6 +1465,7 @@ static class LiveRunner
                         UiBlocked: unknownDialog || largeOverlay,
                         now,
                         RepairDialogOpen: dialog != RepairDialog.None,
+                        NpcDialogOverPuzzle: npcDialogOverPuzzle,
                         WorldMapOpen: worldMap,
                         SmithyDialog: smithyDialog,
                         Stock: stock,
@@ -1490,7 +1517,7 @@ static class LiveRunner
                     }
 
                     input.Apply(command);
-                    bool repairBlocksPuzzle = dialog != RepairDialog.None;
+                    bool repairBlocksPuzzle = dialog != RepairDialog.None || npcDialogOverPuzzle;
                     if (squirrelOpen && repairBlocksPuzzle)
                         squirrelCovered = true;
                     else if (squirrelCovered && squirrelOpen)
@@ -1514,7 +1541,9 @@ static class LiveRunner
                         if (!puzzleRepairLogged)
                         {
                             puzzleRepairLogged = true;
-                            log.Write($"[{now:hh\\:mm\\:ss}] 허풍선 중 수리 창이 열려 수리를 먼저 넘깁니다.");
+                            log.Write(npcDialogOverPuzzle
+                                ? $"[{now:hh\\:mm\\:ss}] 허풍선 위에 NPC 대화창이 열려 먼저 QUIT로 닫습니다(닫힐 때까지 넣지 않음)."
+                                : $"[{now:hh\\:mm\\:ss}] 허풍선 중 수리 창이 열려 수리를 먼저 넘깁니다.");
                         }
                     }
                     else if (puzzleRepairSince != TimeSpan.MinValue)
@@ -1623,7 +1652,8 @@ static class LiveRunner
                         || episodeForce
                         || puzzleTimeUrgent;
                     // 수리 창이 판을 막고 있어도 판 46초가 넘었거나 남은시간이 마감이면 그대로 넣는다(입력칸은 수리 창 아래쪽에 있다).
-                    bool puzzleBlocked = repairBlocksPuzzle && !episodeForce && !puzzleTimeUrgent;
+                    // NPC 대화창은 마감이어도 넣지 않는다. 키보드를 잡고 있어 칸에 안 들어가고, 넣는 1~2초 동안 QUIT를 못 누른다(12/12 04:02).
+                    bool puzzleBlocked = (repairBlocksPuzzle && !episodeForce && !puzzleTimeUrgent) || npcDialogOverPuzzle;
                     int puzzleTries = episodeAge >= PuzzleEpisodeOneTry ? 1 : episodeAge >= PuzzleEpisodeForce ? 2 : 3;
                     // 남은시간이 짧으면 한 번에 넣는다(한 번 더 치는 데 약 5초).
                     if (puzzleTimeUrgent || (puzzleSecondsLeft >= 0 && puzzleSecondsLeft <= PuzzleClock.SubmitSecondsLeft))

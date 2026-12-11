@@ -59,6 +59,26 @@ for (int i = 0; i < args.Length; i++)
         Console.WriteLine($"서버 확인 창 {found}/{total}프레임 | 처음 {first}번째");
         return 0;
     }
+    if (arg == "--dump-frames" && i + 2 < args.Length)
+    {
+        // 기록 영상의 프레임을 모두 jpg로 꺼낸다(실전 판을 눈으로 확인할 때). 게임에 입력을 보내지 않는다.
+        BundledFiles.Prepare();
+        using var dumpVideo = File.OpenRead(Path.GetFullPath(args[++i]));
+        string dumpDir = Directory.CreateDirectory(Path.GetFullPath(args[++i])).FullName;
+        using var dumpCapture = new VideoCapture(dumpVideo, VideoCaptureAPIs.FFMPEG, Array.Empty<int>());
+        using var dumpFrame = new Mat();
+        using var dumpScreen = new RepairScreen();
+        using var dumpHud = new HudReader();
+        int dumped = 0;
+        while (dumpCapture.Read(dumpFrame) && !dumpFrame.Empty())
+        {
+            // 프레임마다 판단 몇 가지를 같이 적는다: NPC 대화창, 수리 문구, 서버 확인 창, 입력칸 칸 수.
+            Console.WriteLine($"{dumped:D3} | 대화창 {(dumpScreen.IsDialogPanelOpen(dumpFrame) ? "예" : "-")} | 수리 {dumpScreen.ReadDialog(dumpFrame)} | 서버확인창 {(dumpHud.HasSystemConfirmDialog(dumpFrame) ? "예" : "-")} | 입력칸 {PuzzleField.CountCells(dumpFrame)}칸");
+            Cv2.ImWrite(Path.Combine(dumpDir, $"{dumped++:D3}.jpg"), dumpFrame);
+        }
+        Console.WriteLine($"프레임 {dumped}장을 {dumpDir}에 저장했습니다.");
+        return 0;
+    }
     if (arg == "--verify")
     {
         verify = true;
@@ -394,6 +414,7 @@ static int RunPilot()
     failures.AddRange(ExpectWorldMap(hud, "public/만리장성수리.mp4", TimeSpan.FromSeconds(7), TimeSpan.FromSeconds(10.5)));
     failures.AddRange(ExpectSmithyDialogs(hud, "public/벽돌구매.mp4", TimeSpan.FromSeconds(13), TimeSpan.FromSeconds(18.5)));
     failures.AddRange(ExpectServerDialogs(hud));
+    failures.AddRange(ExpectPuzzleNpcDialog(hud));
     failures.AddRange(ExpectTransitionSequence(hud, "public/MapleStory Worlds-신바람_ 봉황 2026-11-26 21-44-05.mp4",
         [WallAtlas.Wall3, WallAtlas.Wall4, WallAtlas.Wall3], "만리장성 3↔4"));
     failures.AddRange(ExpectTransitionSequence(hud, "public/MapleStory Worlds-신바람_ 봉황 2026-11-26 21-44-26.mp4",
@@ -490,6 +511,37 @@ static List<string> ExpectWorldMap(HudReader hud, string recording, TimeSpan fro
         }
     }
     return ["지역지도 화면을 판별하지 못했습니다."];
+}
+
+// 12/12 04:02 메인 PC: 허풍선 위에 NPC 대화창(수리 문구 아님)이 떠 키보드를 잡았다. 대화창으로 알아봐야 하고(수리 문구·서버 창은 아님),
+// 대화창 없는 같은 판 화면은 대화창으로 보면 안 된다.
+static List<string> ExpectPuzzleNpcDialog(HudReader hud)
+{
+    var failures = new List<string>();
+    using var screen = new RepairScreen();
+    using (Mat covered = Cv2.ImRead(Path.GetFullPath("Verification/puzzle-npc-dialog-1212.jpg"), ImreadModes.Color))
+    {
+        if (covered.Empty())
+            failures.Add("허풍선 위 NPC 대화창 정지화면 없음");
+        else
+        {
+            if (!screen.IsDialogPanelOpen(covered))
+                failures.Add("허풍선 위 NPC 대화창을 대화창으로 알아보지 못합니다.");
+            if (screen.ReadDialog(covered) != RepairDialog.None)
+                failures.Add("허풍선 위 NPC 대화창을 수리 문구로 잘못 읽습니다.");
+            if (hud.HasSystemConfirmDialog(covered))
+                failures.Add("허풍선 위 NPC 대화창을 서버 확인 창으로 잘못 봅니다.");
+        }
+    }
+    using (Mat clear = Cv2.ImRead(Path.GetFullPath("Verification/puzzle-no-dialog-1212.jpg"), ImreadModes.Color))
+    {
+        if (clear.Empty())
+            failures.Add("대화창 없는 허풍선 정지화면 없음");
+        else if (screen.IsDialogPanelOpen(clear))
+            failures.Add("대화창이 없는 허풍선 화면을 대화창으로 잘못 봅니다.");
+    }
+    Console.WriteLine($"허풍선 위 NPC 대화창 | {(failures.Count == 0 ? "통과" : "실패")}");
+    return failures;
 }
 
 // 서버 연결 확인 창(재접속 묻기, 연결 중)은 바닥 색과 상관없이 찾아야 하고, 평소 화면·수리·구매·허풍선 화면에서는 아니어야 한다.

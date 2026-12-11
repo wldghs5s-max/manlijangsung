@@ -44,7 +44,8 @@ sealed record FieldView(
     bool PuzzleOpen = false,
     bool SquirrelOpen = false,
     bool UnknownInterior = false,
-    (int X, int Y)? GuknaeSecretaryAt = null);
+    (int X, int Y)? GuknaeSecretaryAt = null,
+    bool NpcDialogOverPuzzle = false);
 
 sealed record FieldCommand(
     FieldKey? Hold,
@@ -95,6 +96,7 @@ sealed class FieldPilot
     private static readonly ClickTarget RepairNextClick = new(959, 723);
     private static readonly ClickTarget RepairQuitClick = new(1134, 722);
     private static readonly TimeSpan PuzzleRepairClickGap = TimeSpan.FromMilliseconds(80);
+    private static readonly TimeSpan NpcDialogQuitGap = TimeSpan.FromMilliseconds(700);
 
     private readonly Random random;
     private readonly HashSet<string>? allowedWalls;
@@ -140,6 +142,7 @@ sealed class FieldPilot
     private TimeSpan supplyAt = TimeSpan.MinValue;
     private TimeSpan lastDash = TimeSpan.MinValue;
     private TimeSpan lastDialogTap = TimeSpan.MinValue;
+    private TimeSpan lastNpcQuitClick = TimeSpan.MinValue;
     private int dialogDismissTries;
 
     private int smithWaypointIndex;
@@ -385,6 +388,21 @@ sealed class FieldPilot
             return Wait(view.SquirrelOpen
                 ? "다람쥐 옆 수리 문구 처리 대기"
                 : view.PuzzleOpen ? "허풍선 전에 수리 창 처리 대기" : "수리 대화창 처리 대기");
+        }
+
+        // 허풍선 위의 NPC 대화창(수리 문구 아님)은 QUIT만 누른다. NEXT는 NPC 메뉴로 넘어갈 수 있어 누르지 않는다.
+        // 닫히는 순간에 누른 클릭이 뒤의 NPC에 들어가면 대화창이 다시 열리므로(12/12 04:02) 0.7초 간격을 둔다.
+        if (view.NpcDialogOverPuzzle && view.PuzzleOpen)
+        {
+            ResetStuck(view.Now);
+            bool clickedLately = (lastNpcQuitClick != TimeSpan.MinValue && view.Now - lastNpcQuitClick < NpcDialogQuitGap)
+                || (lastDialogTap != TimeSpan.MinValue && view.Now - lastDialogTap < NpcDialogQuitGap);
+            if (!clickedLately)
+            {
+                lastNpcQuitClick = view.Now;
+                return new FieldCommand(null, null, false, "허풍선 위 NPC 대화창을 마우스로 QUIT", RepairQuitClick);
+            }
+            return Wait("허풍선 위 NPC 대화창이 닫히길 기다림");
         }
 
         if (view.PuzzleOpen)
@@ -2712,6 +2730,19 @@ static class FieldRehearsal
         if (afterRepair.Tap is not null || afterRepair.Hold is not null || afterRepair.Dash)
             failures.Add("수리를 넘긴 뒤에는 허풍선 입력만 기다리고 이동하면 안 됩니다.");
 
+        // 12/12 04:02: 허풍선 위 NPC 대화창(수리 문구 아님). QUIT만, 0.7초 간격으로 누른다.
+        var npcPilot = new FieldPilot(new Random(1));
+        FieldCommand npcFirst = npcPilot.Decide(new FieldView(WallAtlas.Wall1, 36, 8, false, false, TimeSpan.FromSeconds(10), PuzzleOpen: true, NpcDialogOverPuzzle: true));
+        if (npcFirst.Tap is not null || npcFirst.Hold is not null || npcFirst.Dash
+            || npcFirst.Click is not ClickTarget npcQuit || npcQuit.X != 1134 || npcQuit.Y != 722)
+            failures.Add("허풍선 위에 NPC 대화창이 열리면 QUIT를 마우스로 눌러야 합니다.");
+        FieldCommand npcSoon = npcPilot.Decide(new FieldView(WallAtlas.Wall1, 36, 8, false, false, TimeSpan.FromSeconds(10.3), PuzzleOpen: true, NpcDialogOverPuzzle: true));
+        if (npcSoon.Click is not null || npcSoon.Tap is not null || npcSoon.Hold is not null)
+            failures.Add("NPC 대화창 QUIT는 0.7초 안에 다시 누르면 안 됩니다(닫힌 뒤 NPC를 다시 누를 수 있음).");
+        FieldCommand npcAgain = npcPilot.Decide(new FieldView(WallAtlas.Wall1, 36, 8, false, false, TimeSpan.FromSeconds(10.8), PuzzleOpen: true, NpcDialogOverPuzzle: true));
+        if (npcAgain.Click is not ClickTarget npcQuitAgain || npcQuitAgain.X != 1134)
+            failures.Add("NPC 대화창이 남아 있으면 0.7초 뒤 QUIT를 다시 눌러야 합니다(NEXT는 누르지 않음).");
+
         var squirrelPilot = new FieldPilot(new Random(1));
         FieldCommand squirrelRepair = squirrelPilot.Decide(new FieldView(
             WallAtlas.Wall3, 20, 14, false, false, TimeSpan.FromSeconds(1),
@@ -2800,6 +2831,14 @@ static class FieldRehearsal
         success.OnFrame(false, 0, TimeSpan.FromSeconds(2), null, null);
         if (!success.TryFinish(false, TimeSpan.FromSeconds(3.2), out string won, out _) || won != "자동성공")
             failures.Add("한 번 입력 후 창이 닫히면 자동 성공이어야 합니다: " + won);
+
+        // 12/12 04:03: 입력 뒤 판이 닫히는 걸 못 보고 접속이 끊긴 판은 성공이 아니다(성공 회차는 학습 정답으로 쓰인다).
+        var cut = new PuzzleLedger();
+        cut.OnFrame(true, 1, TimeSpan.Zero, null, null);
+        cut.NoteAutoTyped("닭소장미궁산", "테스트");
+        cut.ForceFinish("접속끊김", "테스트", out string cutOutcome, out _);
+        if (cutOutcome != "접속끊김" || cut.Attempts.Any(a => a.Result == "성공"))
+            failures.Add("판이 닫히기 전에 끊긴 기록이 성공으로 적힙니다: " + cutOutcome);
 
         var gaveUp = new PuzzleLedger();
         gaveUp.OnFrame(true, 4, TimeSpan.Zero, null, null);
