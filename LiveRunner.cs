@@ -323,7 +323,7 @@ static class LiveRunner
         log.Write(OperatingSystem.IsMacOS()
             ? "  F8  : 즉시 종료 (맥북은 Fn+F8)"
             : "  F8  : 즉시 종료 (END는 게임 스킬 키라 쓰지 않음)");
-        log.Write("  허풍선이 뜨면 알람을 울립니다. 회차마다 여섯 글자가 안정되면 바로, 15초까지 안 안정되면 그때의 답을 넣습니다. 멈추지 않고 결과가 날 때까지 계속 넣습니다.");
+        log.Write("  허풍선이 뜨면 알람 없이 바로 풉니다. 회차마다 여섯 글자가 안정되면 바로, 15초까지 안 안정되면 그때의 답을 넣습니다. 멈추지 않고 결과가 날 때까지 계속 넣습니다.");
         log.Write("  다람쥐 야바위가 나오면 도토리 다람쥐를 따라가다가 멈추면 클릭합니다.");
         log.Write("  로그와 허풍선 영상은 exe 옆 봉황기록 폴더에 쌓입니다. 폴더를 통째로 보내면 됩니다.");
         log.Write("==================================================");
@@ -1151,8 +1151,8 @@ static class LiveRunner
                     }
                     if (puzzleArchive.JustOpened)
                     {
+                        // 12/11: 자동 풀이가 믿을 만해져 허풍선이 뜰 때는 알람을 울리지 않는다(멈춤·끊김 알람은 그대로).
                         log.Write($"[{now:hh\\:mm\\:ss}] 허풍선 1회차 감지. 글자가 안정되면 바로 입력합니다.");
-                        AlertSound.Play();
                         if (puzzleGuard.NoteOpening(now))
                         {
                             if (PuzzleGuard.Enabled)
@@ -1171,7 +1171,6 @@ static class LiveRunner
                     {
                         string fresh = puzzleArchive.RestartReason is null ? "" : " | " + puzzleArchive.RestartReason;
                         log.Write($"[{now:hh\\:mm\\:ss}] 허풍선 {puzzleArchive.EpisodeAttempt}회차 | 새 미니게임 | 이전 글자는 사용하지 않음{fresh}");
-                        AlertSound.Play();
                     }
                     if (puzzleOpen && puzzles.OpenError is string puzzleError && !puzzleOcrErrorLogged)
                     {

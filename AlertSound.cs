@@ -13,9 +13,9 @@ static class AlertSound
     {
         if (!OperatingSystem.IsWindows())
             return OperatingSystem.IsMacOS()
-                ? "허풍선 알림은 맥 알림음을 세 번 울립니다."
+                ? "멈춤·끊김 알림은 맥 알림음을 세 번 울립니다."
                 : "알림음은 Windows에서만 납니다.";
-        return "허풍선 알림은 기본 소리 장치로, 지금 Windows 음량 그대로 부드럽게 냅니다.";
+        return "멈춤·끊김 알림은 기본 소리 장치로, 지금 Windows 음량 그대로 부드럽게 냅니다.";
     }
     // 다람쥐 판 동안 2초마다 울리는 짧은 알림. Windows에서도 경보음(약 1.5초) 대신 짧은 한 음을 낸다.
     // 경보음이 울리는 중이면 끊지 않고 건너뛴다(PlaySound는 앞 소리를 멈춘다).
