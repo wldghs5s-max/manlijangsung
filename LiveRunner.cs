@@ -318,6 +318,7 @@ static class LiveRunner
         if (puzzleKeys is not null)
             log.Write("  허풍선 기록 중에만 직접 친 키를 모아 정답으로 남깁니다(keys.json). 그 밖의 키는 기록하지 않습니다.");
         log.Write($"  기록 폴더: {RunData.Root}");
+        log.Write($"  PC 이름: {Environment.MachineName} (여러 PC의 기록을 합칠 때 구분용)");
         log.Write($"  로그 파일: {log.LogPath}");
         log.Write("  F11 : 시작 / 일시정지");
         log.Write(OperatingSystem.IsMacOS()

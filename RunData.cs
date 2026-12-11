@@ -25,6 +25,8 @@ static class RunData
 
         Root = Path.Combine(exeDir, FolderName);
         Directory.CreateDirectory(PuzzleRoot);
+        // 다른 PC로 exe만 옮겨도 첫 실행에 기록 폴더 구조가 다 보이게 다람쥐 폴더도 미리 만든다.
+        Directory.CreateDirectory(Path.Combine(Root, "다람쥐"));
 
         string guide = Path.Combine(Root, "안내.txt");
         if (!File.Exists(guide))
