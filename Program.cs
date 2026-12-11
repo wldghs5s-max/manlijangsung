@@ -39,6 +39,8 @@ for (int i = 0; i < args.Length; i++)
         using var scanVideo = File.OpenRead(Path.GetFullPath(args[++i]));
         using var scanCapture = new VideoCapture(scanVideo, VideoCaptureAPIs.FFMPEG, Array.Empty<int>());
         using var scanFrame = new Mat();
+        // 세 번째 인자를 주면 처음 걸린 프레임을 그 파일로 저장한다(오탐 확인용).
+        string? scanSave = i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal) ? args[++i] : null;
         int total = 0, found = 0, first = -1;
         while (scanCapture.Read(scanFrame) && !scanFrame.Empty())
         {
@@ -46,7 +48,11 @@ for (int i = 0; i < args.Length; i++)
             {
                 found++;
                 if (first < 0)
+                {
                     first = total;
+                    if (scanSave is not null)
+                        Cv2.ImWrite(Path.GetFullPath(scanSave), scanFrame);
+                }
             }
             total++;
         }
@@ -504,6 +510,24 @@ static List<string> ExpectServerDialogs(HudReader hud)
             failures.Add("서버 확인 창 정지화면 없음 " + still);
         else if (!hud.HasSystemConfirmDialog(image))
             failures.Add("서버 확인 창을 찾지 못했습니다 " + still);
+        else if (!hud.HasSystemConfirmDialog(image, squirrelBoard: true))
+            failures.Add("다람쥐 판 위로 뜬 서버 확인 창을 글귀로 찾지 못합니다 " + still);
+    }
+
+    // 12/12 서브 PC: 강물이 흐르는 다람쥐 배경을 확인 창으로 잘못 봐서 판 도중에 멈췄다. 다람쥐 판 화면은 확인 창이 아니어야 한다.
+    string[] squirrelBoards = ["Verification/squirrel-river-floor.png", "Verification/squirrel-sand-floor.png", "Verification/squirrel-dirt-floor.png"];
+    using (var squirrelCheck = new SquirrelTracker())
+    {
+        foreach (string still in squirrelBoards)
+        {
+            using Mat image = Cv2.ImRead(Path.GetFullPath(still), ImreadModes.Color);
+            if (image.Empty())
+                failures.Add("다람쥐 판 정지화면 없음 " + still);
+            else if (!squirrelCheck.ShowsPrompt(image))
+                failures.Add("다람쥐 판을 알아보지 못했습니다 " + still);
+            else if (hud.HasSystemConfirmDialog(image, squirrelBoard: true))
+                failures.Add("다람쥐 판을 서버 확인 창으로 잘못 봤습니다 " + still);
+        }
     }
 
     int checkedFrames = 0;

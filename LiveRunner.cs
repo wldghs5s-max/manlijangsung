@@ -845,7 +845,8 @@ static class LiveRunner
                             if (capturer.TryCapture(raw) && !raw.Empty())
                             {
                                 Mat watched = PlaceFrame(raw, frame);
-                                if (hud.HasSystemConfirmDialog(watched))
+                                bool squirrelBoardSeen = squirrels.ShowsPrompt(watched);
+                                if (hud.HasSystemConfirmDialog(watched, squirrelBoardSeen))
                                 {
                                     // 끊김 확인 창이 보이면 판이 남아 있어도 다시 움직이지 않는다.
                                     disconnectPaused = true;
@@ -854,7 +855,7 @@ static class LiveRunner
                                     continue;
                                 }
                                 bool puzzleSeen = puzzles.PanelVisible(watched);
-                                bool squirrelSeen = !puzzleSeen && squirrels.ShowsPrompt(watched);
+                                bool squirrelSeen = !puzzleSeen && squirrelBoardSeen;
                                 if (puzzleSeen || squirrelSeen)
                                 {
                                     autoResumeRequested = true;
@@ -1188,7 +1189,7 @@ static class LiveRunner
                     // 판이 멈춘 채 화면에 남아 이 검사를 건너뛰었고, 5시간 동안 멈춘 판에 '가가가가가가'를 넣었다(입력칸 0칸, 기록 영상 11GB).
                     // 판이 떠 있을 때는 잘못 걸려 멈추면 시간 초과가 되므로 1.5초 동안 계속 보여야 멈춘다.
                     TimeSpan confirmHold = puzzleOpen || squirrelOpen ? TimeSpan.FromMilliseconds(1500) : TimeSpan.FromMilliseconds(700);
-                    if (hud.HasSystemConfirmDialog(normalized))
+                    if (hud.HasSystemConfirmDialog(normalized, squirrelOpen))
                     {
                         if (systemConfirmSince == TimeSpan.MinValue)
                         {

@@ -223,10 +223,14 @@ sealed class HudReader : IDisposable
         return innerTotal > 0 && (double)innerDark / innerTotal >= 0.45;
     }
 
-    public bool HasSystemConfirmDialog(Mat frame)
+    // squirrelBoard: 다람쥐 판이 떠 있으면 색 규칙(파란 버튼 + 황토 창)을 쓰지 않고 창 글귀만 본다.
+    // 12/12 01:14 서브 PC: 강물이 흐르는 다람쥐 배경(파란 물 띠 + 갈색 땅)을 확인 창으로 잘못 보고 판 도중에 멈췄다.
+    public bool HasSystemConfirmDialog(Mat frame, bool squirrelBoard = false)
     {
         if (frame.Width != 1920 || frame.Height != 1080 || frame.Type() != MatType.CV_8UC3)
             return false;
+        if (squirrelBoard)
+            return HasServerDialogText(frame);
 
         int stride = (int)frame.Step();
         int blue = 0;
